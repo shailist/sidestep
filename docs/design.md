@@ -210,6 +210,12 @@ It never allocates and never calls an API.
 
 Any code that must break one of these rules carries a comment that explains why it is safe, and a test that exercises it.
 
+Commits are serialized by a lock inside the library, taken before a protocol stops or gates any thread.
+Without it, two commits patching targets in one page could interleave their protection changes:
+one would restore the page to read-only while the other is still writing to it.
+The end-to-end tests crashed this way before the lock existed.
+Two separate copies of the library in one process do not share the lock.
+
 ## Relocating Instructions on x64
 
 The relocator copies the instructions the patch overwrites into the trampoline and rewrites any whose meaning depends on their address.
@@ -301,7 +307,7 @@ It moves to C++20 only if C++20 turns out to give a clear advantage, such as con
 
 | Crate | Contents | Depends on |
 |---|---|---|
-| `sidestep-core` | Transactions, plans, strategy traits, the hook model and errors. No architecture or OS code. | nothing in the workspace |
+| `sidestep-core` | Transactions, plans, strategy traits, the hook model and errors, plus the two built-in strategies that need nothing but the system-call strategy: `NearPool` and `PlainWrite`. No architecture or OS code. | `spin`, for locks that work without `std` |
 | `sidestep-x64` | Decoding, relocation, and stub and patch generation for x64. | core, iced-x86 |
 | `sidestep-windows` | Memory, threads, system calls and the thread-safety protocols. | core |
 | `sidestep` | The public Rust crate: wires in the defaults for the current target. | all three above |
@@ -369,3 +375,5 @@ Testing covers what proofs cannot:
 | Q19 | The relocator is tested differentially in an emulator, on real prologues, and under stress. |
 | Q20 | This document comes before any code. |
 | Q21 | Targeted formal verification from the start: Kani, TLA+, loom and Miri. |
+| Q22 | Shared state (the system-call strategy and the memory pool) lives in an explicit instance the caller creates; there is no process-wide default. |
+| Q23 | A failed commit gives the plan back when it is still valid, so the caller can retry with another protocol without planning again. |

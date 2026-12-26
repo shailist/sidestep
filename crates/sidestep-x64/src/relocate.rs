@@ -20,17 +20,8 @@
 
 use alloc::vec::Vec;
 use iced_x86::{Code, Encoder, Instruction, OpKind};
+use sidestep_core::arch::Relocated;
 use sidestep_core::{Displacement, Error, ErrorKind, Result};
-
-/// Code relocated to a new address and followed by a jump back to the code after the overwritten instructions.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Relocated {
-    /// The encoded code, ready to be copied to the new address.
-    pub code: Vec<u8>,
-    /// For each original instruction, in order:
-    /// its offset from the original start, and the offset of its relocated form from the new start.
-    pub map: Vec<(u32, u32)>,
-}
 
 /// Relocates `instructions`, which were decoded from `code` (the memory at their original address),
 /// to run from `new_address`, and appends a jump to `resume_address`.
@@ -292,7 +283,7 @@ impl<'a> Item<'a> {
     }
 }
 
-const ABSOLUTE_JUMP_LEN: u64 = 14;
+pub(crate) const ABSOLUTE_JUMP_LEN: u64 = 14;
 
 /// Maps a branch target to an instruction of the block, or to an address outside it.
 /// Returns `None` for a target inside an instruction of the block.

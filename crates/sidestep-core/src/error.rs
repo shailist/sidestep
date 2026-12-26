@@ -31,6 +31,10 @@ pub enum ErrorKind {
     Unsupported,
     /// An argument is invalid, for example a null address.
     InvalidArgument,
+    /// The hook is not in the state the operation needs, for example installing a detour that is already installed.
+    HookState,
+    /// A commit failed after writing some patches, and restoring the bytes it had written also failed.
+    PartiallyApplied,
 }
 
 impl ErrorKind {
@@ -48,6 +52,8 @@ impl ErrorKind {
             ErrorKind::Timeout => "timed out",
             ErrorKind::Unsupported => "unsupported",
             ErrorKind::InvalidArgument => "invalid argument",
+            ErrorKind::HookState => "hook is in the wrong state for this operation",
+            ErrorKind::PartiallyApplied => "commit failed and could not restore what it wrote",
         }
     }
 }

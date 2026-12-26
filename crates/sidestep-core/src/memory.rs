@@ -1,0 +1,178 @@
+//! The memory strategy, which provides memory for stubs, trampolines and switches, and its built-in `NearPool`.
+
+use crate::near::find_free_block;
+use crate::os::{Protection, SystemCalls};
+use crate::{AddressRange, Error, ErrorKind, Result};
+use alloc::vec::Vec;
+
+/// What a hook needs from the memory strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryRequest {
+    /// Every byte of the memory must lie inside this range.
+    pub window: AddressRange,
+    /// The memory should be as close to this address as possible.
+    pub near: u64,
+    /// Bytes of executable memory, for the stub and the trampoline.
+    pub code_len: usize,
+    /// Bytes of writable data memory, for switches; at least 8-byte aligned.
+    pub data_len: usize,
+}
+
+/// Memory the strategy provided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Allocation {
+    /// The start of the executable memory, aligned to 16 bytes.
+    pub code: u64,
+    /// The start of the data memory, aligned to 8 bytes.
+    pub data: u64,
+}
+
+/// The memory strategy.
+///
+/// Its methods run while preparing, never inside a commit window, so they may allocate and take locks.
+pub trait Memory: Send + Sync {
+    /// The name of the strategy, for error messages.
+    fn name(&self) -> &'static str;
+
+    /// Provides memory that satisfies `request`.
+    fn allocate(&self, system: &dyn SystemCalls, request: &MemoryRequest) -> Result<Allocation>;
+
+    /// Copies `bytes` into executable memory this strategy provided.
+    ///
+    /// Other threads may be running other code in the same pages,
+    /// so the pages must stay executable throughout.
+    ///
+    /// # Safety
+    ///
+    /// `address..address + bytes.len()` must lie inside one allocation from this strategy,
+    /// and no thread may be running the bytes being replaced.
+    unsafe fn write_code(&self, system: &dyn SystemCalls, address: u64, bytes: &[u8]) -> Result<()>;
+}
+
+/// The built-in memory strategy: blocks of the allocation granularity near targets, shared by many hooks.
+///
+/// Each block is one allocation (64 KB on Windows).
+/// Its last page holds data and stays writable; the other pages hold code and stay executable.
+/// Hooks take memory from a block in order and never give it back,
+/// which matches the default reclamation strategy: stubs and trampolines stay allocated.
+pub struct NearPool {
+    blocks: spin::Mutex<Vec<Block>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Block {
+    range: AddressRange,
+    code_end: u64,
+    next_code: u64,
+    next_data: u64,
+}
+
+impl Block {
+    fn take(&mut self, request: &MemoryRequest) -> Option<Allocation> {
+        if !request.window.contains_range(&self.range) {
+            return None;
+        }
+        let code = align_up(self.next_code, 16);
+        let data = align_up(self.next_data, 8);
+        let code_end = code.checked_add(request.code_len as u64)?;
+        let data_end = data.checked_add(request.data_len as u64)?;
+        if code_end > self.code_end || data_end > self.range.end {
+            return None;
+        }
+        self.next_code = code_end;
+        self.next_data = data_end;
+        Some(Allocation { code, data })
+    }
+}
+
+impl NearPool {
+    const NAME: &'static str = "NearPool";
+
+    /// An empty pool; it allocates blocks as hooks need them.
+    pub const fn new() -> Self {
+        NearPool {
+            blocks: spin::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Default for NearPool {
+    fn default() -> Self {
+        NearPool::new()
+    }
+}
+
+impl Memory for NearPool {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn allocate(&self, system: &dyn SystemCalls, request: &MemoryRequest) -> Result<Allocation> {
+        let granularity = system.allocation_granularity();
+        let page = system.page_size();
+        let too_large = request.code_len as u64 > granularity - page || request.data_len as u64 > page;
+        if too_large {
+            return Err(Error::new(ErrorKind::InvalidArgument).in_strategy(Self::NAME));
+        }
+
+        let mut blocks = self.blocks.lock();
+        if let Some(allocation) = blocks.iter_mut().find_map(|block| block.take(request)) {
+            return Ok(allocation);
+        }
+
+        let base = find_free_block(system, request.window, request.near, granularity)
+            .map_err(|error| error.in_strategy(Self::NAME))?;
+        system
+            .allocate(base, granularity, Protection::ReadWrite)
+            .map_err(|error| error.in_strategy(Self::NAME))?;
+        let code_end = base + granularity - page;
+        let code = AddressRange {
+            start: base,
+            end: code_end,
+        };
+        if let Err(error) = system.protect(code, Protection::ReadExecute) {
+            let _ = system.free(base);
+            return Err(error.in_strategy(Self::NAME));
+        }
+        let mut block = Block {
+            range: AddressRange {
+                start: base,
+                end: base + granularity,
+            },
+            code_end,
+            next_code: base,
+            next_data: code_end,
+        };
+        let allocation = block
+            .take(request)
+            .ok_or(Error::new(ErrorKind::NoMemory).in_strategy(Self::NAME))?;
+        blocks.push(block);
+        Ok(allocation)
+    }
+
+    unsafe fn write_code(&self, system: &dyn SystemCalls, address: u64, bytes: &[u8]) -> Result<()> {
+        let range = AddressRange::with_len(address, bytes.len() as u64).ok_or(
+            Error::new(ErrorKind::InvalidArgument)
+                .at(address)
+                .in_strategy(Self::NAME),
+        )?;
+        // The lock keeps two writers from interleaving their protection changes on a shared page.
+        let _blocks = self.blocks.lock();
+        system
+            .protect(range, Protection::ReadWriteExecute)
+            .map_err(|error| error.in_strategy(Self::NAME))?;
+        // SAFETY: the caller guarantees the range is inside one of this pool's blocks, which is now writable,
+        // and that no thread runs the bytes being replaced.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len()) };
+        system
+            .protect(range, Protection::ReadExecute)
+            .map_err(|error| error.in_strategy(Self::NAME))?;
+        system
+            .flush_instruction_cache(range)
+            .map_err(|error| error.in_strategy(Self::NAME))
+    }
+}
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    value.div_ceil(alignment) * alignment
+}

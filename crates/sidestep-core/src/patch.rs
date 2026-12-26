@@ -1,0 +1,143 @@
+//! Writing patches: the thread-safety strategy, the built-in `PlainWrite`, and the shared write routine.
+
+use crate::arch::PatchBytes;
+use crate::os::{Protection, RegionState, SystemCalls};
+use crate::{AddressRange, Error, ErrorKind, Result};
+
+/// One write a commit makes: the bytes at `address` change from `expected` to `new`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatchWrite {
+    /// Where the bytes are written.
+    pub address: u64,
+    /// The bytes the plan was made from; the write fails if memory holds anything else.
+    pub expected: PatchBytes,
+    /// The bytes written, as long as `expected`.
+    pub new: PatchBytes,
+}
+
+/// An instruction whose code moves when the patches are written.
+///
+/// A thread stopped at `from` can continue at `to` and run the same instructions.
+/// Protocols that move threads, such as suspend-and-relocate, use these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadMove {
+    /// The address of an instruction the patches overwrite.
+    pub from: u64,
+    /// The address of the same instruction in the trampoline.
+    pub to: u64,
+}
+
+/// The thread-safety strategy: how patches are written while other threads may be running the targets.
+pub trait ThreadSafety: Send + Sync {
+    /// The name of the protocol, for error messages.
+    fn name(&self) -> &'static str;
+
+    /// Makes every write in `writes`, in order, or none of them.
+    ///
+    /// Implementations allocate whatever they need before stopping or gating any thread,
+    /// and call [`write_patches`] (or do its checks themselves) once other threads are out of the way.
+    /// A failure that leaves the writes undone must not have the kind [`ErrorKind::PartiallyApplied`].
+    ///
+    /// # Safety
+    ///
+    /// Every write must replace whole instructions in code with bytes that are valid to run there,
+    /// and `moves` must describe where each overwritten instruction runs after the writes.
+    unsafe fn apply(&self, system: &dyn SystemCalls, writes: &[PatchWrite], moves: &[ThreadMove]) -> Result<()>;
+}
+
+/// The simplest protocol: writes the patches and does nothing about other threads.
+///
+/// Use it only when no other thread can be running the targets,
+/// for example before the process starts any other thread.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlainWrite;
+
+impl ThreadSafety for PlainWrite {
+    fn name(&self) -> &'static str {
+        "PlainWrite"
+    }
+
+    unsafe fn apply(&self, system: &dyn SystemCalls, writes: &[PatchWrite], _moves: &[ThreadMove]) -> Result<()> {
+        // SAFETY: forwarded from the caller.
+        unsafe { write_patches(system, writes) }.map_err(|error| error.in_strategy(self.name()))
+    }
+}
+
+/// Checks that every write's target still holds its expected bytes, then makes every write, in order.
+///
+/// If a write fails, the writes already made are undone in reverse order.
+/// It neither allocates nor takes locks, so it can run while other threads are suspended.
+///
+/// # Safety
+///
+/// As for [`ThreadSafety::apply`]; additionally, no other thread may be running the bytes being written.
+pub unsafe fn write_patches(system: &dyn SystemCalls, writes: &[PatchWrite]) -> Result<()> {
+    for write in writes {
+        let range = range_of(write)?;
+        let region = system.query(write.address)?;
+        let readable = region.state == RegionState::Committed
+            && region.protection.is_readable()
+            && region.range.contains_range(&range);
+        if !readable {
+            return Err(Error::new(ErrorKind::TargetChanged).at(write.address));
+        }
+        // SAFETY: the range was just reported committed and readable.
+        if !unsafe { memory_equals(write.address, write.expected.as_slice()) } {
+            return Err(Error::new(ErrorKind::TargetChanged).at(write.address));
+        }
+    }
+
+    for (index, write) in writes.iter().enumerate() {
+        // SAFETY: forwarded from the caller; the expected bytes were checked above.
+        if let Err(error) = unsafe { write_bytes(system, write.address, write.new.as_slice()) } {
+            for done in writes[..index].iter().rev() {
+                // SAFETY: restores bytes this function wrote a moment ago.
+                if unsafe { write_bytes(system, done.address, done.expected.as_slice()) }.is_err() {
+                    return Err(Error::new(ErrorKind::PartiallyApplied).at(done.address));
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn range_of(write: &PatchWrite) -> Result<AddressRange> {
+    if write.expected.len() != write.new.len() {
+        return Err(Error::new(ErrorKind::InvalidArgument).at(write.address));
+    }
+    AddressRange::with_len(write.address, write.new.len() as u64)
+        .ok_or(Error::new(ErrorKind::InvalidArgument).at(write.address))
+}
+
+/// # Safety
+///
+/// `address..address + bytes.len()` must be readable.
+unsafe fn memory_equals(address: u64, bytes: &[u8]) -> bool {
+    bytes.iter().enumerate().all(|(offset, &byte)| {
+        // SAFETY: the caller guarantees the range is readable.
+        unsafe { core::ptr::read_volatile((address as *const u8).add(offset)) == byte }
+    })
+}
+
+/// Makes the range writable, writes `bytes`, restores the protection, and flushes the instruction cache.
+/// Fails only before writing anything.
+///
+/// # Safety
+///
+/// The range must be code that no thread is running, and `bytes` must be valid to run there.
+unsafe fn write_bytes(system: &dyn SystemCalls, address: u64, bytes: &[u8]) -> Result<()> {
+    let range = AddressRange::with_len(address, bytes.len() as u64).ok_or(Error::new(ErrorKind::InvalidArgument))?;
+    let old = system.protect(range, Protection::ReadWriteExecute)?;
+    for (offset, &byte) in bytes.iter().enumerate() {
+        // SAFETY: the range is writable now, and the caller guarantees no thread runs it.
+        unsafe { core::ptr::write_volatile((address as *mut u8).add(offset), byte) };
+    }
+    // The bytes are in place, so the write counts as done even if what follows fails:
+    // a failed restore leaves the page writable with correct code,
+    // and x64 keeps instruction fetch coherent with stores, so a failed flush changes nothing there.
+    // Returning an error here would make the caller skip undoing this write.
+    let _ = system.protect(range, old);
+    let _ = system.flush_instruction_cache(range);
+    Ok(())
+}

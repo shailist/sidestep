@@ -14,6 +14,7 @@ sidestep-core = { path = "crates/sidestep-core" }
 sidestep-x64 = { path = "crates/sidestep-x64" }
 sidestep-windows = { path = "crates/sidestep-windows" }
 sidestep = { path = "crates/sidestep" }
+spin = { version = "0.12", default-features = false, features = ["spin_mutex", "once"] }
 iced-x86 = { version = "1.22", default-features = false, features = ["no_std", "decoder", "encoder", "op_code_info", "instr_info"] }
 
 [workspace.lints.rust]

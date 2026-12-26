@@ -20,6 +20,8 @@ const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const PAGE_WRITECOPY: u32 = 0x08;
+const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const THREAD_GET_CONTEXT: u32 = 0x0008;
@@ -199,6 +201,8 @@ fn to_windows(protection: Protection) -> u32 {
         Protection::ReadWrite => PAGE_READWRITE,
         Protection::ReadExecute => PAGE_EXECUTE_READ,
         Protection::ReadWriteExecute => PAGE_EXECUTE_READWRITE,
+        Protection::WriteCopy => PAGE_WRITECOPY,
+        Protection::ExecuteWriteCopy => PAGE_EXECUTE_WRITECOPY,
         Protection::Other(value) => value,
     }
 }
@@ -210,6 +214,9 @@ fn from_windows(protection: u32) -> Protection {
         PAGE_READWRITE => Protection::ReadWrite,
         PAGE_EXECUTE_READ => Protection::ReadExecute,
         PAGE_EXECUTE_READWRITE => Protection::ReadWriteExecute,
+        PAGE_WRITECOPY => Protection::WriteCopy,
+        PAGE_EXECUTE_WRITECOPY => Protection::ExecuteWriteCopy,
+        // Guard pages and execute-only pages stay `Other`, so they never count as readable.
         other => Protection::Other(other),
     }
 }

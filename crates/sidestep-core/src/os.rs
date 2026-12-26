@@ -22,8 +22,27 @@ pub enum Protection {
     ReadExecute,
     /// Read, write and execute.
     ReadWriteExecute,
+    /// Read, and copy on write.
+    WriteCopy,
+    /// Read, execute, and copy on write.
+    ExecuteWriteCopy,
     /// A protection sidestep does not model, carried as the OS's own value.
     Other(u32),
+}
+
+impl Protection {
+    /// Returns whether memory with this protection can be read without faulting.
+    pub const fn is_readable(self) -> bool {
+        matches!(
+            self,
+            Protection::Read
+                | Protection::ReadWrite
+                | Protection::ReadExecute
+                | Protection::ReadWriteExecute
+                | Protection::WriteCopy
+                | Protection::ExecuteWriteCopy
+        )
+    }
 }
 
 /// Whether a region of the address space is in use.

@@ -1,0 +1,166 @@
+//! What the core needs from an instruction-set architecture, and the patch-shape strategy.
+//!
+//! The core plans hooks in terms of addresses and byte strings.
+//! An [`Architecture`] decodes and rewrites machine code for it,
+//! and a [`PatchShape`] chooses the bytes written at a target.
+//! Both are architecture-specific, so their implementations live in crates such as `sidestep-x64`.
+
+use crate::{AddressRange, Error, ErrorKind, Result};
+use alloc::vec::Vec;
+
+/// A short byte string stored inline, for patches and the bytes they overwrite.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PatchBytes {
+    bytes: [u8; PatchBytes::CAPACITY],
+    len: u8,
+}
+
+impl PatchBytes {
+    /// The most bytes a `PatchBytes` holds.
+    /// The longest built-in patch is 14 bytes, and the instructions it overwrites can end up to 14 bytes later.
+    pub const CAPACITY: usize = 32;
+
+    /// An empty byte string.
+    pub const fn new() -> Self {
+        PatchBytes {
+            bytes: [0; Self::CAPACITY],
+            len: 0,
+        }
+    }
+
+    /// Copies `bytes`, or fails with [`ErrorKind::InvalidArgument`] if they do not fit.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let mut stored = PatchBytes::new();
+        stored.extend(bytes)?;
+        Ok(stored)
+    }
+
+    /// Appends `bytes`, or fails with [`ErrorKind::InvalidArgument`] if they do not fit.
+    pub fn extend(&mut self, bytes: &[u8]) -> Result<()> {
+        let start = self.len as usize;
+        let end = start + bytes.len();
+        if end > Self::CAPACITY {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
+        self.bytes[start..end].copy_from_slice(bytes);
+        self.len = end as u8;
+        Ok(())
+    }
+
+    /// The stored bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    /// The number of stored bytes.
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Returns whether no bytes are stored.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Default for PatchBytes {
+    fn default() -> Self {
+        PatchBytes::new()
+    }
+}
+
+impl core::fmt::Debug for PatchBytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (index, byte) in self.as_slice().iter().enumerate() {
+            if index > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{byte:02X}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Where an unconditional jump at the start of some code goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpTarget {
+    /// The jump goes to this address.
+    Direct(u64),
+    /// The jump goes to the address stored in the 8-byte slot at this address.
+    Indirect {
+        /// The address of the slot.
+        slot: u64,
+    },
+}
+
+/// What decoding the code at a target found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Analysis {
+    /// The number of bytes the patch overwrites, rounded up to whole instructions.
+    pub len: usize,
+    /// The number of instructions in those bytes.
+    pub instruction_count: usize,
+    /// Addresses that the relocated instructions must reach with a 32-bit displacement,
+    /// such as the data a RIP-relative `mov` reads.
+    /// The trampoline has to be placed within reach of all of them.
+    pub references: Vec<u64>,
+}
+
+/// Instructions relocated to a new address and followed by a jump back to the code after them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relocated {
+    /// The encoded code, ready to be copied to the new address.
+    pub code: Vec<u8>,
+    /// For each original instruction, in order:
+    /// its offset from the original start, and the offset of its relocated form from the new start.
+    pub map: Vec<(u32, u32)>,
+}
+
+/// The machine-code operations the core needs.
+///
+/// None of these methods runs on a critical path, so they may allocate.
+pub trait Architecture: Send + Sync {
+    /// The name of the architecture, for error messages.
+    fn name(&self) -> &'static str;
+
+    /// The patch shape used when the caller does not choose one.
+    fn default_patch_shape(&self) -> &'static dyn PatchShape;
+
+    /// The longest instruction, in bytes.
+    fn max_instruction_len(&self) -> usize;
+
+    /// Returns where `code`, the memory at `address`, jumps to if it starts with an unconditional jump.
+    fn follow_jump(&self, code: &[u8], address: u64) -> Option<JumpTarget>;
+
+    /// Decodes whole instructions from `code`, the memory at `address`, until they cover at least `min_len` bytes.
+    fn analyze(&self, code: &[u8], address: u64, min_len: usize) -> Result<Analysis>;
+
+    /// The most bytes [`Architecture::relocate`] produces for `instruction_count` instructions.
+    fn relocated_len_bound(&self, instruction_count: usize) -> usize;
+
+    /// Relocates the instructions in the first `len` bytes of `code`, the memory at `address`, to `new_address`,
+    /// and appends a jump to `address + len`.
+    fn relocate(&self, code: &[u8], address: u64, len: usize, new_address: u64) -> Result<Relocated>;
+
+    /// The size of a stub, in bytes.
+    fn stub_len(&self) -> usize;
+
+    /// Encodes, into `out`, a stub at `stub` that jumps to the address stored in the 8-byte switch at `switch`.
+    fn encode_stub(&self, stub: u64, switch: u64, out: &mut PatchBytes) -> Result<()>;
+}
+
+/// The patch-shape strategy: which jump is written at a target.
+pub trait PatchShape: Send + Sync {
+    /// The name of the shape, for error messages.
+    fn name(&self) -> &'static str;
+
+    /// The number of bytes the patch writes at the target.
+    fn patch_len(&self) -> usize;
+
+    /// The addresses the patch at `target` can jump to.
+    /// The stub is placed inside this range.
+    fn destination_window(&self, target: u64) -> AddressRange;
+
+    /// Encodes, into `out`, a patch at `target` that jumps to `destination`.
+    fn encode(&self, target: u64, destination: u64, out: &mut PatchBytes) -> Result<()>;
+}

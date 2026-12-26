@@ -14,3 +14,6 @@ sidestep-windows.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+spin.workspace = true
