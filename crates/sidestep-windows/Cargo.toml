@@ -1,0 +1,14 @@
+[package]
+name = "sidestep-windows"
+description = "Windows support for the sidestep hooking library: memory, threads, system calls and thread-safety protocols."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sidestep-core.workspace = true
+
+[lints]
+workspace = true
