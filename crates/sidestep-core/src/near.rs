@@ -49,6 +49,11 @@ fn search_up(
 }
 
 /// The highest fitting block below `near`.
+///
+/// The OS reports a free region from the queried page upwards, not from the start of the free run,
+/// so walking down region by region would move one page at a time through free space.
+/// Instead, each step tests the highest candidate block directly,
+/// and on a miss moves below whatever used memory the candidate overlaps.
 fn search_down(
     system: &dyn SystemCalls,
     window: AddressRange,
@@ -56,37 +61,35 @@ fn search_down(
     size: u64,
     granularity: u64,
 ) -> Result<Option<u64>> {
-    let mut address = near.min(window.end);
-    while address > window.start {
-        let region = system.query(address - 1)?;
-        if region.state == RegionState::Free {
-            let below = AddressRange {
-                start: window.start,
-                end: address,
-            };
-            let usable = region.range.intersection(&below);
-            if let Some(block) = usable.and_then(|usable| last_fit(usable, size, granularity)) {
-                return Ok(Some(block));
-            }
-        }
-        if region.range.start >= address {
+    let mut top = near.min(window.end);
+    let mut previous = u64::MAX;
+    loop {
+        let Some(latest) = top.checked_sub(size) else {
+            return Ok(None);
+        };
+        let candidate = latest - latest % granularity;
+        // Each step lowers the candidate; the check guards the loop against an OS that reports inconsistent regions.
+        if candidate < window.start || candidate >= previous {
             return Ok(None);
         }
-        address = region.range.start;
+        previous = candidate;
+        let region = system.query(candidate)?;
+        if region.state == RegionState::Free && region.range.end >= candidate + size {
+            return Ok(Some(candidate));
+        }
+        top = if region.state == RegionState::Free {
+            // The free run is too short: the block must end where the used memory after it starts.
+            region.range.end
+        } else {
+            region.allocation_start
+        };
     }
-    Ok(None)
 }
 
 fn first_fit(range: AddressRange, size: u64, granularity: u64) -> Option<u64> {
     let start = align_up(range.start, granularity)?;
     let end = start.checked_add(size)?;
     (end <= range.end).then_some(start)
-}
-
-fn last_fit(range: AddressRange, size: u64, granularity: u64) -> Option<u64> {
-    let latest = range.end.checked_sub(size)?;
-    let start = latest - latest % granularity;
-    (start >= range.start).then_some(start)
 }
 
 fn align_up(value: u64, granularity: u64) -> Option<u64> {
@@ -108,6 +111,7 @@ mod tests {
     /// An address space made of the given used ranges; everything else is free.
     struct FakeSpace {
         used: Vec<AddressRange>,
+        queries: core::cell::Cell<usize>,
     }
 
     impl FakeSpace {
@@ -117,6 +121,7 @@ mod tests {
                     .iter()
                     .map(|&(start, end)| AddressRange::new(start, end).unwrap())
                     .collect(),
+                queries: core::cell::Cell::new(0),
             }
         }
     }
@@ -128,21 +133,18 @@ mod tests {
         fn allocation_granularity(&self) -> u64 {
             0x10000
         }
+        /// Reports regions the way Windows does: from the queried page upwards.
         fn query(&self, address: u64) -> Result<Region> {
+            let page = address - address % 0x1000;
+            self.queries.set(self.queries.get() + 1);
             if let Some(used) = self.used.iter().find(|used| used.contains(address)) {
                 return Ok(Region {
-                    range: *used,
+                    range: AddressRange::new(page, used.end).unwrap(),
+                    allocation_start: used.start,
                     state: RegionState::Committed,
                     protection: Protection::Read,
                 });
             }
-            let start = self
-                .used
-                .iter()
-                .filter(|used| used.end <= address)
-                .map(|used| used.end)
-                .max()
-                .unwrap_or(0);
             let end = self
                 .used
                 .iter()
@@ -151,7 +153,8 @@ mod tests {
                 .min()
                 .unwrap_or(u64::MAX);
             Ok(Region {
-                range: AddressRange::new(start, end).unwrap(),
+                range: AddressRange::new(page, end).unwrap(),
+                allocation_start: page,
                 state: RegionState::Free,
                 protection: Protection::NoAccess,
             })
@@ -190,6 +193,13 @@ mod tests {
             unimplemented!()
         }
         fn close(&self, _: ThreadHandle) {}
+        fn now(&self) -> u64 {
+            0
+        }
+        fn yield_now(&self) {}
+        fn has_exited(&self, _: ThreadHandle) -> Result<bool> {
+            unimplemented!()
+        }
     }
 
     const WINDOW: AddressRange = AddressRange {
@@ -232,6 +242,34 @@ mod tests {
         // 0x1FFF_8000..0x2000_0000 is free but smaller than one granule after alignment.
         let error = find_free_block(&space, WINDOW, 0x1500_0000, 0x10000).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NoMemory);
+    }
+
+    #[test]
+    fn crosses_large_free_and_used_regions_in_few_queries() {
+        // 64 TB of free space, then a 2 TB reservation, then the target's module.
+        let space = FakeSpace::new(&[
+            (0x4000_0000_0000, 0x4200_0000_0000),
+            (0x4200_0000_0000, 0x4200_1000_0000),
+        ]);
+        let window = AddressRange {
+            start: 0x1_0000,
+            end: 0x7FFF_FFFF_0000,
+        };
+        let found = find_free_block(&space, window, 0x4200_0800_0000, 0x10000).unwrap();
+        assert_eq!(
+            found, 0x4200_1000_0000,
+            "the free block right above the module is closest"
+        );
+        assert!(space.queries.get() < 20, "{} queries", space.queries.get());
+
+        // With nothing free above, the search goes below the reservation in a few steps.
+        let space = FakeSpace::new(&[
+            (0x4000_0000_0000, 0x4200_0000_0000),
+            (0x4200_0000_0000, 0x7FFF_FFFF_0000),
+        ]);
+        let found = find_free_block(&space, window, 0x4200_0800_0000, 0x10000).unwrap();
+        assert_eq!(found, 0x3FFF_FFFF_0000);
+        assert!(space.queries.get() < 20, "{} queries", space.queries.get());
     }
 
     #[test]

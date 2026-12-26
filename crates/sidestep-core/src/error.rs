@@ -35,6 +35,8 @@ pub enum ErrorKind {
     HookState,
     /// A commit failed after writing some patches, and restoring the bytes it had written also failed.
     PartiallyApplied,
+    /// A call inside the bytes the patch overwrites, other than the last instruction, would return into the middle of the patch.
+    InnerCall,
 }
 
 impl ErrorKind {
@@ -54,6 +56,7 @@ impl ErrorKind {
             ErrorKind::InvalidArgument => "invalid argument",
             ErrorKind::HookState => "hook is in the wrong state for this operation",
             ErrorKind::PartiallyApplied => "commit failed and could not restore what it wrote",
+            ErrorKind::InnerCall => "a call inside the overwritten bytes would return into the patch",
         }
     }
 }

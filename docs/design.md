@@ -163,9 +163,20 @@ Removal uses the same protocols in reverse.
 | Built-in | How it works | Cost and limits |
 |---|---|---|
 | `PlainWrite` | Writes the patches and does nothing about other threads. | The caller guarantees that no other thread runs the targets, for example before the process's other threads start. |
-| `SuspendAndRelocate` | Suspends other threads, moves any thread whose instruction pointer is inside overwritten bytes to the matching instruction in the trampoline (or back, on removal), writes the patches, then resumes the threads. | Suspends every other thread by default; the caller may name threads to suspend or to ignore. Touches every suspended thread's context. |
-| `SpinGate` | Atomically writes a 2-byte jump to itself (`EB FE`) at the target, so arriving threads loop there. Waits until no thread is inside the rest of the overwritten bytes, writes those bytes, then atomically replaces the gate with the start of the patch. | Suspends nothing and raises no exceptions. Needs a first instruction of at least 2 bytes, and a 2-byte atomic write at the target. |
-| `ExceptionGate` | Writes a faulting byte at the target and lets a vectored exception handler move threads that hit it to the trampoline. Then writes the patch. | Needs a process-wide exception handler and a lock-free table of active gates. Anti-cheat products may watch exceptions. |
+| `SuspendAndRelocate` | Suspends other threads until a full pass finds none left, moves any thread whose instruction pointer is inside overwritten bytes to the matching instruction in the trampoline, writes the patches, then resumes the threads. On removal, threads in the trampoline stay there, because it stays allocated. | Suspends every other thread by default; the caller may name threads to suspend or to ignore. Touches every suspended thread's context. |
+| `SpinGate` | Atomically writes a 2-byte jump to itself (`EB FE`) at the target, so arriving threads loop there. Waits until it has seen every thread outside the rest of the overwritten bytes, writes those bytes, then atomically replaces the gate with the start of the patch. | Suspends nothing and raises no exceptions. Needs a first instruction of at least 2 bytes, whose first 2 bytes lie in one cache line. Gives up after a timeout (1 second by default) and removes the gates. |
+| `ExceptionGate` | The same steps as `SpinGate`, with a 1-byte `hlt` as the gate; a vectored exception handler sends threads that hit it to the trampoline. | Works on 1-byte first instructions, and gated threads do not spin. Needs a process-wide exception handler and a lock-free table of gates. Anti-cheat products may watch exceptions. |
+
+The models in `verification/tla` check the three coordinated protocols, and list what they assume.
+Two findings shaped the code, one from writing the models and one from the stress tests:
+
+- `SuspendAndRelocate` assumes no thread is created between its last enumeration pass and the end of the write.
+  One more pass after writing narrows that gap: it moves any new thread it finds inside the overwritten bytes.
+- A thread can hit the exception gate just before the gate is replaced and reach the handler afterwards.
+  The kernel names a general-protection fault by decoding the faulting instruction,
+  so if it decodes after the replacement, it reports an access violation with data address `0xFFFFFFFFFFFFFFFF` instead of a privileged instruction.
+  For either report at a current or former gate address whose byte is no longer `hlt`, the handler re-runs the instruction now there.
+  Before the handler recognised the access-violation form, the stress tests crashed this way.
 
 ### Memory
 
@@ -340,15 +351,11 @@ Testing covers what proofs cannot:
 
 ## Open Questions
 
-1. **Exception gate lifetime.** Should the vectored exception handler stay registered for the library's lifetime, or be removed after each commit?
-   Removing it means waiting until no thread is still on its way to the handler, a wait with no natural bound.
-2. **Reading contexts of running threads.** `SpinGate` must check where running threads are without suspending them.
-   Polling `NtGetContextThread` is one way to do this; we need to confirm that it is reliable on current Windows versions before depending on it.
-3. **Control Flow Guard.** Calling `original()` is an indirect call, which CFG checks in processes built with `/guard:cf`.
+1. **Control Flow Guard.** Calling `original()` is an indirect call, which CFG checks in processes built with `/guard:cf`.
    Executable memory allocated without `PAGE_TARGETS_INVALID` is a valid call target by default; this needs a test in a CFG-enforced process.
-4. **Function-bounds check.** Should the `.pdata` check for branches into overwritten bytes be on by default?
+2. **Function-bounds check.** Should the `.pdata` check for branches into overwritten bytes be on by default?
    It refuses more targets, but it catches a class of corruption that otherwise goes unnoticed.
-5. **Workspace details.** Rust edition (2024) and the minimum supported Rust version.
+3. **Workspace details.** Rust edition (2024) and the minimum supported Rust version.
 
 ## Decision Log
 
@@ -377,3 +384,7 @@ Testing covers what proofs cannot:
 | Q21 | Targeted formal verification from the start: Kani, TLA+, loom and Miri. |
 | Q22 | Shared state (the system-call strategy and the memory pool) lives in an explicit instance the caller creates; there is no process-wide default. |
 | Q23 | A failed commit gives the plan back when it is still valid, so the caller can retry with another protocol without planning again. |
+| Q24 | The exception gate's handler is registered on first use and never unregistered. The registered pointer is a stub in never-freed memory: while the library is loaded it forwards to the real handler, and at unload it is switched to return `EXCEPTION_CONTINUE_SEARCH`. The real handler redirects threads at active gates, and re-runs a late fault at a former gate whose byte is no longer `hlt`. |
+| Q25 | A `call` inside the overwritten bytes, other than the last instruction, makes the plan fail unless the hook opts in: a thread inside the callee would return into the middle of the patch. |
+| Q26 | The exception gate writes `hlt` (`F4`), which debuggers do not stop on by default. |
+| Open question | Reading a running thread's registers with `NtGetContextThread` gives consistent instruction starts: 20,000 reads of a thread in a three-instruction loop all landed on one of its three instructions (Windows 11 build 26300). `SpinGate` and `ExceptionGate` depend on this. |

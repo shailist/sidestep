@@ -71,6 +71,7 @@ struct Install {
 pub struct InstallOptions {
     patch_shape: Option<Box<dyn PatchShape>>,
     max_jumps_followed: usize,
+    allow_inner_calls: bool,
 }
 
 impl InstallOptions {
@@ -84,6 +85,16 @@ impl InstallOptions {
     /// The default is 16.
     pub fn max_jumps_followed(&mut self, count: usize) -> &mut Self {
         self.max_jumps_followed = count;
+        self
+    }
+
+    /// Accepts a target whose overwritten bytes contain a call that is not their last instruction.
+    ///
+    /// Planning refuses such targets by default with [`ErrorKind::InnerCall`]:
+    /// a thread inside the callee when the patch is written returns into the middle of the patch.
+    /// Use this only when no thread can be inside the callee during the commit.
+    pub fn allow_inner_calls(&mut self) -> &mut Self {
+        self.allow_inner_calls = true;
         self
     }
 }
@@ -124,6 +135,7 @@ impl<'s> Transaction<'s> {
         let options = InstallOptions {
             patch_shape: None,
             max_jumps_followed: 16,
+            allow_inner_calls: false,
         };
         let install = Install {
             slot: detour.slot(),
@@ -407,6 +419,11 @@ fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMov
     let target = resolve_target(sidestep, target, options.max_jumps_followed)?;
     let code = read_code(system, target, CODE_READ_LEN)?;
     let analysis = architecture.analyze(&code, target, shape.patch_len())?;
+    if let Some(&call) = analysis.inner_calls.first()
+        && !options.allow_inner_calls
+    {
+        return Err(Error::new(ErrorKind::InnerCall).at(call));
+    }
 
     let window = restrict_to_references(shape.destination_window(target), &analysis.references)
         .ok_or(Error::new(ErrorKind::OutOfRange).at(target).in_strategy(shape.name()))?;
@@ -448,15 +465,22 @@ fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMov
         from: target + from as u64,
         to: trampoline + to as u64,
     }));
+    let patch_first_instruction_len = architecture
+        .analyze(patch_bytes.as_slice(), target, 1)?
+        .first_instruction_len;
     let record = Box::new(HookRecord {
         target,
+        trampoline,
         original_bytes,
         patch_bytes,
+        patch_first_instruction_len,
     });
     let write = PatchWrite {
         address: target,
         expected: original_bytes,
         new: patch_bytes,
+        first_instruction_len: analysis.first_instruction_len,
+        equivalent_code: trampoline,
     };
     Ok((
         Step::Install {
@@ -481,6 +505,8 @@ fn plan_remove(slot: &'static HookSlot) -> Result<(Step, PatchWrite)> {
         address: record.target,
         expected: record.patch_bytes,
         new: record.original_bytes,
+        first_instruction_len: record.patch_first_instruction_len,
+        equivalent_code: record.trampoline,
     };
     Ok((Step::Remove { slot }, write))
 }

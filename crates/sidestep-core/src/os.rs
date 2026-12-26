@@ -59,8 +59,11 @@ pub enum RegionState {
 /// A run of pages with the same state, as the OS reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
-    /// The pages of the region.
+    /// The pages from the queried page to the end of the run of pages with the same state and protection.
+    /// Like Windows, it starts at the queried page, not at the start of the run.
     pub range: AddressRange,
+    /// The start of the allocation that holds the region; for free memory, the start of `range`.
+    pub allocation_start: u64,
     /// Whether the region is in use.
     pub state: RegionState,
     /// The region's protection; meaningful only when it is committed.
@@ -111,6 +114,9 @@ pub trait SystemCalls {
     /// Returns the ID of the thread.
     fn thread_id(&self, thread: ThreadHandle) -> Result<u32>;
 
+    /// Returns whether the thread has started exiting, after which it runs no more user code.
+    fn has_exited(&self, thread: ThreadHandle) -> Result<bool>;
+
     /// Returns the ID of the calling thread.
     fn current_thread_id(&self) -> u32;
 
@@ -120,7 +126,10 @@ pub trait SystemCalls {
     /// Resumes a thread suspended by [`SystemCalls::suspend`].
     fn resume(&self, thread: ThreadHandle) -> Result<()>;
 
-    /// Reads the registers of a suspended thread.
+    /// Reads the registers of a thread.
+    ///
+    /// For a running thread, the result must be a state the thread was really in,
+    /// such as an instruction start it was at; gating protocols poll running threads this way.
     fn registers(&self, thread: ThreadHandle) -> Result<ThreadRegisters>;
 
     /// Moves a suspended thread to another instruction.
@@ -128,4 +137,11 @@ pub trait SystemCalls {
 
     /// Closes a thread handle.
     fn close(&self, thread: ThreadHandle);
+
+    /// A monotonic clock, in units of 100 nanoseconds, for bounding waits.
+    /// It must not make a system call that can block, because protocols call it while other threads are stopped.
+    fn now(&self) -> u64;
+
+    /// Gives the rest of the calling thread's time slice to other threads.
+    fn yield_now(&self);
 }

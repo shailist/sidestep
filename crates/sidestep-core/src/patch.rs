@@ -13,6 +13,13 @@ pub struct PatchWrite {
     pub expected: PatchBytes,
     /// The bytes written, as long as `expected`.
     pub new: PatchBytes,
+    /// The length of the first instruction in `expected`.
+    /// Gating protocols gate this instruction and wait for threads to leave the bytes after it.
+    pub first_instruction_len: usize,
+    /// An address that runs the same code as `address` does both before and after the write.
+    /// A thread that arrives at `address` while the write is in progress can continue here instead;
+    /// for a detour, this is the trampoline, which runs the original code.
+    pub equivalent_code: u64,
 }
 
 /// An instruction whose code moves when the patches are written.
@@ -72,6 +79,27 @@ impl ThreadSafety for PlainWrite {
 ///
 /// As for [`ThreadSafety::apply`]; additionally, no other thread may be running the bytes being written.
 pub unsafe fn write_patches(system: &dyn SystemCalls, writes: &[PatchWrite]) -> Result<()> {
+    verify_expected(system, writes)?;
+
+    for (index, write) in writes.iter().enumerate() {
+        // SAFETY: forwarded from the caller; the expected bytes were checked above.
+        if let Err(error) = unsafe { write_bytes(system, write.address, write.new.as_slice()) } {
+            for done in writes[..index].iter().rev() {
+                // SAFETY: restores bytes this function wrote a moment ago.
+                if unsafe { write_bytes(system, done.address, done.expected.as_slice()) }.is_err() {
+                    return Err(Error::new(ErrorKind::PartiallyApplied).at(done.address));
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Fails with [`ErrorKind::TargetChanged`] unless every write's target is readable and holds its expected bytes.
+///
+/// It neither allocates nor takes locks.
+pub fn verify_expected(system: &dyn SystemCalls, writes: &[PatchWrite]) -> Result<()> {
     for write in writes {
         let range = range_of(write)?;
         let region = system.query(write.address)?;
@@ -84,19 +112,6 @@ pub unsafe fn write_patches(system: &dyn SystemCalls, writes: &[PatchWrite]) -> 
         // SAFETY: the range was just reported committed and readable.
         if !unsafe { memory_equals(write.address, write.expected.as_slice()) } {
             return Err(Error::new(ErrorKind::TargetChanged).at(write.address));
-        }
-    }
-
-    for (index, write) in writes.iter().enumerate() {
-        // SAFETY: forwarded from the caller; the expected bytes were checked above.
-        if let Err(error) = unsafe { write_bytes(system, write.address, write.new.as_slice()) } {
-            for done in writes[..index].iter().rev() {
-                // SAFETY: restores bytes this function wrote a moment ago.
-                if unsafe { write_bytes(system, done.address, done.expected.as_slice()) }.is_err() {
-                    return Err(Error::new(ErrorKind::PartiallyApplied).at(done.address));
-                }
-            }
-            return Err(error);
         }
     }
     Ok(())

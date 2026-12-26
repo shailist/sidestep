@@ -36,7 +36,7 @@ pub use sidestep_core::{
 pub use sidestep_x64::{Rel32, X64};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use sidestep_windows::NtdllExports;
+pub use sidestep_windows::{ExceptionGate, NtdllExports, SpinGate, SuspendAndRelocate, ThreadSelection};
 
 /// Creates an instance for the current architecture, with the given system-call and memory strategies.
 pub fn new(system: impl SystemCalls + Send + Sync + 'static, memory: impl Memory + 'static) -> Sidestep {

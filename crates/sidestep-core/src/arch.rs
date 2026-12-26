@@ -100,6 +100,11 @@ pub struct Analysis {
     pub len: usize,
     /// The number of instructions in those bytes.
     pub instruction_count: usize,
+    /// The length of the first instruction.
+    pub first_instruction_len: usize,
+    /// Calls among those instructions, other than the last one, given by their addresses.
+    /// A thread inside such a call's callee during the commit would return into the middle of the patch.
+    pub inner_calls: Vec<u64>,
     /// Addresses that the relocated instructions must reach with a 32-bit displacement,
     /// such as the data a RIP-relative `mov` reads.
     /// The trampoline has to be placed within reach of all of them.

@@ -90,8 +90,10 @@ impl<F: Function> Default for Detour<F> {
 #[derive(Debug)]
 pub(crate) struct HookRecord {
     pub target: u64,
+    pub trampoline: u64,
     pub original_bytes: PatchBytes,
     pub patch_bytes: PatchBytes,
+    pub patch_first_instruction_len: usize,
 }
 
 /// The untyped state of a detour, shared with transactions.

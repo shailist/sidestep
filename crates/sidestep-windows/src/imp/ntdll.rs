@@ -30,6 +30,8 @@ const THREAD_QUERY_INFORMATION: u32 = 0x0040;
 const THREAD_ACCESS: u32 = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION;
 
 const STATUS_NO_MORE_ENTRIES: NtStatus = 0x8000_001A_u32 as NtStatus;
+/// The exit status of a thread that is still running.
+const STATUS_PENDING: NtStatus = 0x103;
 
 const SYSTEM_BASIC_INFORMATION: u32 = 0;
 const MEMORY_BASIC_INFORMATION: u32 = 0;
@@ -141,6 +143,7 @@ ntdll_functions! {
     resume_thread = "NtResumeThread": fn(Handle, *mut u32);
     get_context_thread = "NtGetContextThread": fn(Handle, *mut c_void);
     set_context_thread = "NtSetContextThread": fn(Handle, *mut c_void);
+    yield_execution = "NtYieldExecution": fn();
     close = "NtClose": fn(Handle);
 }
 
@@ -183,6 +186,45 @@ impl NtdllExports {
             page_size: info.page_size as u64,
             allocation_granularity: info.allocation_granularity as u64,
         })
+    }
+}
+
+impl NtdllExports {
+    fn basic_information(&self, thread: ThreadHandle) -> Result<ThreadBasicInformation> {
+        let mut info = ThreadBasicInformation::default();
+        // SAFETY: the buffer is a THREAD_BASIC_INFORMATION of the size passed.
+        let status = unsafe {
+            (self.functions.query_information_thread)(
+                thread.0 as Handle,
+                THREAD_BASIC_INFORMATION,
+                (&raw mut info).cast(),
+                size_of::<ThreadBasicInformation>() as u32,
+                core::ptr::null_mut(),
+            )
+        };
+        check(status, ErrorKind::ThreadOperation)?;
+        Ok(info)
+    }
+}
+
+/// The interrupt time, in units of 100 ns since boot, read from the shared user data page without a system call.
+fn interrupt_time() -> u64 {
+    const INTERRUPT_TIME_LOW: usize = 0x7FFE_0008;
+    const INTERRUPT_TIME_HIGH_1: usize = 0x7FFE_000C;
+    const INTERRUPT_TIME_HIGH_2: usize = 0x7FFE_0010;
+    loop {
+        // SAFETY: the kernel maps KUSER_SHARED_DATA read-only at 0x7FFE0000 in every process.
+        // It writes the high part twice, around the low part, so equal high parts mean a consistent read.
+        let (high_1, low, high_2) = unsafe {
+            (
+                core::ptr::read_volatile(INTERRUPT_TIME_HIGH_1 as *const u32),
+                core::ptr::read_volatile(INTERRUPT_TIME_LOW as *const u32),
+                core::ptr::read_volatile(INTERRUPT_TIME_HIGH_2 as *const u32),
+            )
+        };
+        if high_1 == high_2 {
+            return ((high_1 as u64) << 32) | low as u64;
+        }
     }
 }
 
@@ -252,8 +294,14 @@ impl SystemCalls for NtdllExports {
         let start = info.base_address as u64;
         let range = AddressRange::with_len(start, info.region_size as u64)
             .ok_or(Error::new(ErrorKind::InvalidArgument).at(address))?;
+        let allocation_start = if state == RegionState::Free {
+            start
+        } else {
+            info.allocation_base as u64
+        };
         Ok(Region {
             range,
+            allocation_start,
             state,
             protection: from_windows(info.protect),
         })
@@ -333,19 +381,11 @@ impl SystemCalls for NtdllExports {
     }
 
     fn thread_id(&self, thread: ThreadHandle) -> Result<u32> {
-        let mut info = ThreadBasicInformation::default();
-        // SAFETY: the buffer is a THREAD_BASIC_INFORMATION of the size passed.
-        let status = unsafe {
-            (self.functions.query_information_thread)(
-                thread.0 as Handle,
-                THREAD_BASIC_INFORMATION,
-                (&raw mut info).cast(),
-                size_of::<ThreadBasicInformation>() as u32,
-                core::ptr::null_mut(),
-            )
-        };
-        check(status, ErrorKind::ThreadOperation)?;
-        Ok(info.unique_thread as u32)
+        Ok(self.basic_information(thread)?.unique_thread as u32)
+    }
+
+    fn has_exited(&self, thread: ThreadHandle) -> Result<bool> {
+        Ok(self.basic_information(thread)?.exit_status != STATUS_PENDING)
     }
 
     fn current_thread_id(&self) -> u32 {
@@ -389,6 +429,15 @@ impl SystemCalls for NtdllExports {
     fn close(&self, thread: ThreadHandle) {
         // SAFETY: `thread` is a handle this strategy returned; closing an invalid handle only fails.
         unsafe { (self.functions.close)(thread.0 as Handle) };
+    }
+
+    fn now(&self) -> u64 {
+        interrupt_time()
+    }
+
+    fn yield_now(&self) {
+        // SAFETY: NtYieldExecution takes no arguments.
+        unsafe { (self.functions.yield_execution)() };
     }
 }
 
@@ -497,5 +546,83 @@ mod tests {
             system.close(handle);
         }
         assert!(seen);
+    }
+
+    core::arch::global_asm!(
+        ".text",
+        ".globl sidestep_test_spin",
+        "sidestep_test_spin:",
+        // Spins until the byte at rcx is non-zero. The loop is the only code between the two labels.
+        "2:  pause",
+        "    cmp byte ptr [rcx], 0",
+        "    je 2b",
+        ".globl sidestep_test_spin_end",
+        "sidestep_test_spin_end:",
+        "    ret",
+    );
+
+    unsafe extern "C" {
+        fn sidestep_test_spin(stop: *const AtomicBool);
+        fn sidestep_test_spin_end();
+    }
+
+    fn find_thread(system: &NtdllExports, wanted: u32) -> ThreadHandle {
+        let mut current = system.next_thread(None).unwrap();
+        while let Some(handle) = current {
+            if system.thread_id(handle).unwrap() == wanted {
+                return handle;
+            }
+            current = system.next_thread(Some(handle)).unwrap();
+            system.close(handle);
+        }
+        panic!("thread {wanted} not found");
+    }
+
+    /// Open question 2 of the design: the spin gate reads where running threads are without suspending them.
+    /// A thread spinning in a three-instruction loop must always be seen inside the loop, never at a stale or torn address.
+    #[test]
+    fn reads_a_running_thread_consistently() {
+        let system = NtdllExports::resolve().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let id = Arc::new(AtomicU32::new(0));
+        let worker = {
+            let (stop, id) = (stop.clone(), id.clone());
+            std::thread::spawn(move || {
+                id.store(peb::current_thread_id(), Ordering::SeqCst);
+                // SAFETY: the loop reads the flag, which outlives the thread.
+                unsafe { sidestep_test_spin(&*stop) };
+            })
+        };
+        while id.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let handle = find_thread(&system, id.load(Ordering::SeqCst));
+        let loop_range = AddressRange::new(
+            sidestep_test_spin as unsafe extern "C" fn(*const AtomicBool) as usize as u64,
+            sidestep_test_spin_end as unsafe extern "C" fn() as usize as u64,
+        )
+        .unwrap();
+
+        // Wait until the worker has entered the loop.
+        while !loop_range.contains(system.registers(handle).unwrap().instruction_pointer) {
+            std::thread::yield_now();
+        }
+        let mut addresses = std::collections::BTreeSet::new();
+        for _ in 0..20_000 {
+            let rip = system.registers(handle).unwrap().instruction_pointer;
+            assert!(
+                loop_range.contains(rip),
+                "read {rip:#X}, outside the loop {loop_range:X?}"
+            );
+            addresses.insert(rip);
+        }
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        system.close(handle);
+        std::eprintln!("distinct instruction pointers seen in the loop: {addresses:X?}");
+        assert!(
+            addresses.len() > 1,
+            "the thread was running, so more than one instruction should be seen"
+        );
     }
 }

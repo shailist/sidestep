@@ -1,0 +1,2 @@
+# TLC writes a trace module next to the model whenever it finds a violation.
+*_TTrace_*
