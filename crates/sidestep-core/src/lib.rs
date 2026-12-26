@@ -8,6 +8,8 @@
 
 pub mod address;
 pub mod error;
+pub mod near;
+pub mod os;
 
 pub use address::{AddressRange, Displacement};
 pub use error::{Error, ErrorKind, InstructionBytes, Result};

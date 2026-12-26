@@ -12,9 +12,9 @@ The design is in [docs/design.md](docs/design.md).
 
 | Crate | Contents | State |
 |---|---|---|
-| `sidestep-core` | Address arithmetic, errors; later transactions, plans and strategy traits | Address arithmetic and errors done |
+| `sidestep-core` | Address arithmetic, errors, the system-call trait, near-memory search; later transactions, plans and strategy traits | Foundations done |
 | `sidestep-x64` | Decoding and relocation for x64 | Decoding and relocation done |
-| `sidestep-windows` | Memory, threads, system calls, thread-safety protocols | Not started |
+| `sidestep-windows` | Memory, threads, system calls, thread-safety protocols | ntdll resolution and the default system-call strategy done |
 | `sidestep` | The public Rust crate | Not started |
 | `sidestep-ffi` | The C ABI and static library | Not started |
 

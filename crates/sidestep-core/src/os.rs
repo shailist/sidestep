@@ -1,0 +1,112 @@
+//! The operations sidestep needs from the operating system, as a strategy.
+//!
+//! The core never calls the OS directly.
+//! Every OS operation goes through a [`SystemCalls`] implementation the caller chooses,
+//! so the caller decides how sidestep reaches the kernel
+//! (for example, through ntdll's exports or through indirect system calls).
+//! Implementations must not allocate or take locks another thread can hold:
+//! these methods run inside commit windows, while other threads are suspended.
+
+use crate::{AddressRange, Result};
+
+/// Access rights of a range of memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    /// No access.
+    NoAccess,
+    /// Read only.
+    Read,
+    /// Read and write.
+    ReadWrite,
+    /// Read and execute.
+    ReadExecute,
+    /// Read, write and execute.
+    ReadWriteExecute,
+    /// A protection sidestep does not model, carried as the OS's own value.
+    Other(u32),
+}
+
+/// Whether a region of the address space is in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionState {
+    /// Nothing is reserved or committed there.
+    Free,
+    /// Reserved, but not backed by memory.
+    Reserved,
+    /// Backed by memory.
+    Committed,
+}
+
+/// A run of pages with the same state, as the OS reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    /// The pages of the region.
+    pub range: AddressRange,
+    /// Whether the region is in use.
+    pub state: RegionState,
+    /// The region's protection; meaningful only when it is committed.
+    pub protection: Protection,
+}
+
+/// The registers of a suspended thread that sidestep reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadRegisters {
+    /// The address of the next instruction the thread runs.
+    pub instruction_pointer: u64,
+    /// The thread's stack pointer.
+    pub stack_pointer: u64,
+}
+
+/// An open handle to a thread, owned by the [`SystemCalls`] implementation that returned it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadHandle(pub usize);
+
+/// The OS operations sidestep uses.
+pub trait SystemCalls {
+    /// The page size.
+    fn page_size(&self) -> u64;
+
+    /// The alignment of addresses that [`SystemCalls::allocate`] accepts.
+    fn allocation_granularity(&self) -> u64;
+
+    /// Describes the region that contains `address`.
+    fn query(&self, address: u64) -> Result<Region>;
+
+    /// Reserves and commits `size` bytes at exactly `address`, which must be aligned to the allocation granularity.
+    fn allocate(&self, address: u64, size: u64, protection: Protection) -> Result<()>;
+
+    /// Releases an allocation made by [`SystemCalls::allocate`], given its address.
+    fn free(&self, address: u64) -> Result<()>;
+
+    /// Changes the protection of `range` and returns the protection its first page had before.
+    fn protect(&self, range: AddressRange, protection: Protection) -> Result<Protection>;
+
+    /// Makes the CPU see code written to `range`.
+    fn flush_instruction_cache(&self, range: AddressRange) -> Result<()>;
+
+    /// Opens the thread after `previous` in the current process, or the first thread when `previous` is `None`.
+    /// Returns `None` after the last thread.
+    /// The caller closes every handle it receives, including `previous` once it has moved on.
+    fn next_thread(&self, previous: Option<ThreadHandle>) -> Result<Option<ThreadHandle>>;
+
+    /// Returns the ID of the thread.
+    fn thread_id(&self, thread: ThreadHandle) -> Result<u32>;
+
+    /// Returns the ID of the calling thread.
+    fn current_thread_id(&self) -> u32;
+
+    /// Suspends the thread.
+    fn suspend(&self, thread: ThreadHandle) -> Result<()>;
+
+    /// Resumes a thread suspended by [`SystemCalls::suspend`].
+    fn resume(&self, thread: ThreadHandle) -> Result<()>;
+
+    /// Reads the registers of a suspended thread.
+    fn registers(&self, thread: ThreadHandle) -> Result<ThreadRegisters>;
+
+    /// Moves a suspended thread to another instruction.
+    fn set_instruction_pointer(&self, thread: ThreadHandle, address: u64) -> Result<()>;
+
+    /// Closes a thread handle.
+    fn close(&self, thread: ThreadHandle);
+}
