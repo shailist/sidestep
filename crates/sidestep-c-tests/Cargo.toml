@@ -14,5 +14,9 @@ sidestep-ffi.workspace = true
 [build-dependencies]
 cc = "1.2"
 
+[dev-dependencies]
+# Finds MSVC for the test that links the static library.
+cc = "1.2"
+
 [lints]
 workspace = true

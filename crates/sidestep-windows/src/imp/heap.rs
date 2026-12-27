@@ -3,6 +3,7 @@
 use super::{pe, peb};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
+use sidestep_core::once::Once;
 
 type RtlCreateHeap = unsafe extern "system" fn(
     flags: u32,
@@ -48,17 +49,17 @@ unsafe impl Sync for Heap {}
 /// static HEAP: sidestep_windows::PrivateHeap = sidestep_windows::PrivateHeap::new();
 /// ```
 pub struct PrivateHeap {
-    heap: spin::Once<Option<Heap>>,
+    heap: Once<Option<Heap>>,
 }
 
 impl PrivateHeap {
     /// An allocator whose heap does not exist yet.
     pub const fn new() -> Self {
-        PrivateHeap { heap: spin::Once::new() }
+        PrivateHeap { heap: Once::new() }
     }
 
     fn heap(&self) -> Option<&Heap> {
-        self.heap.call_once(create_heap).as_ref()
+        self.heap.get_or_init(create_heap).as_ref()
     }
 }
 

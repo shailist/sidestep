@@ -13,6 +13,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use sidestep_core::near::find_free_block;
+use sidestep_core::once::Once;
 use sidestep_core::os::{Protection, SystemCalls};
 use sidestep_core::patch::{PatchWrite, ThreadMove, ThreadSafety};
 use sidestep_core::{AddressRange, Displacement, Error, ErrorKind, Result};
@@ -218,10 +219,10 @@ struct HandlerStub {
     fallback: u64,
 }
 
-static HANDLER: spin::Once<HandlerStub> = spin::Once::new();
+static HANDLER: Once<HandlerStub> = Once::new();
 
 fn ensure_handler(system: &dyn SystemCalls) -> Result<()> {
-    HANDLER.try_call_once(|| install_handler(system)).map(|_| ())
+    HANDLER.get_or_try_init(|| install_handler(system)).map(|_| ())
 }
 
 fn install_handler(system: &dyn SystemCalls) -> Result<HandlerStub> {

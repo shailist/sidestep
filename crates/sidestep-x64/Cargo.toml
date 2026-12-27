@@ -9,6 +9,9 @@ repository.workspace = true
 
 [dependencies]
 sidestep-core.workspace = true
+
+[dev-dependencies]
+# The oracle the decoder and the encoders are tested against.
 iced-x86.workspace = true
 
 [lints]

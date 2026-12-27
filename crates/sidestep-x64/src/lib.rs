@@ -1,8 +1,9 @@
 //! x64 support for sidestep: decoding the code at a target, relocating it into a trampoline,
 //! and encoding stubs, patches and the entry code of context hooks.
 //!
-//! Decoding uses iced-x86.
-//! Relocation planning is sidestep's own: it chooses an encoding for every instruction
+//! The decoder's tables are generated from iced's instruction definitions by `sidestep-x64-generator`;
+//! the decoder, the relocator and the encoders are sidestep's own and never panic.
+//! The relocator chooses an encoding for every instruction
 //! and keeps an exact map from original to relocated instruction offsets.
 
 #![no_std]
@@ -29,12 +30,11 @@ pub mod relocate;
 pub mod shape;
 
 pub use context::Context;
-pub use decode::decode_covering;
+pub use decode::{Instruction, decode, decode_covering};
 pub use relocate::relocate;
 pub use shape::Rel32;
 
 use alloc::vec::Vec;
-use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 use sidestep_core::arch::{
     Analysis, Architecture, ContextEntryCode, ContextEntryRequest, JumpTarget, PatchBytes, PatchShape, Relocated,
 };
@@ -68,16 +68,17 @@ impl Architecture for X64 {
     }
 
     fn follow_jump(&self, code: &[u8], address: u64) -> Option<JumpTarget> {
-        let instruction = Decoder::with_ip(64, code, address, DecoderOptions::NONE).decode();
-        if instruction.is_jmp_short_or_near() {
-            return Some(JumpTarget::Direct(instruction.near_branch_target()));
+        let instruction = decode(code, address)?;
+        if let Some(branch) = instruction
+            .branch()
+            .filter(|branch| branch.kind == decode::BranchKind::Jump)
+        {
+            return Some(JumpTarget::Direct(branch.target));
         }
-        let through_rip_slot = instruction.mnemonic() == Mnemonic::Jmp
-            && instruction.op0_kind() == OpKind::Memory
-            && instruction.is_ip_rel_memory_operand();
-        through_rip_slot.then(|| JumpTarget::Indirect {
-            slot: instruction.ip_rel_memory_address(),
-        })
+        let operand = instruction
+            .rip_relative()
+            .filter(|_| instruction.jumps_through_memory())?;
+        Some(JumpTarget::Indirect { slot: operand.target })
     }
 
     fn analyze(&self, code: &[u8], address: u64, min_len: usize) -> Result<Analysis> {
@@ -85,17 +86,14 @@ impl Architecture for X64 {
         let len = total_len(&instructions);
         let mut inner_calls = Vec::new();
         for instruction in instructions.iter().take(instructions.len().saturating_sub(1)) {
-            if matches!(
-                instruction.flow_control(),
-                FlowControl::Call | FlowControl::IndirectCall
-            ) {
-                fallible::push(&mut inner_calls, instruction.ip())?;
+            if matches!(instruction.flow(), decode::Flow::Call | decode::Flow::IndirectCall) {
+                fallible::push(&mut inner_calls, instruction.address())?;
             }
         }
         let mut references = Vec::new();
         for instruction in &instructions {
-            if instruction.is_ip_rel_memory_operand() && !is_lea(instruction) {
-                fallible::push(&mut references, instruction.ip_rel_memory_address())?;
+            if let Some(operand) = instruction.rip_relative().filter(|_| instruction.lea().is_none()) {
+                fallible::push(&mut references, operand.target)?;
             }
         }
         Ok(Analysis {
@@ -145,10 +143,6 @@ fn total_len(instructions: &[Instruction]) -> usize {
     instructions
         .iter()
         .fold(0usize, |total, instruction| total.saturating_add(instruction.len()))
-}
-
-fn is_lea(instruction: &Instruction) -> bool {
-    matches!(instruction.code(), Code::Lea_r16_m | Code::Lea_r32_m | Code::Lea_r64_m)
 }
 
 #[cfg(test)]

@@ -18,8 +18,8 @@
 //! | `loop`, `loope`, `loopne`, `jecxz`, `jrcxz` | 2 or 3 | 9 or 10 | 18 or 19 |
 //! | RIP-relative memory operand | none | original size | `lea` only: `mov reg, imm` |
 
+use crate::decode::{BranchKind, Instruction};
 use alloc::vec::Vec;
-use iced_x86::{Code, Encoder, Instruction, OpKind};
 use sidestep_core::arch::Relocated;
 use sidestep_core::{Displacement, Error, ErrorKind, Result, fallible};
 
@@ -37,10 +37,13 @@ pub fn relocate(code: &[u8], instructions: &[Instruction], new_address: u64, res
             map: Vec::new(),
         });
     };
-    let original_start = first.ip();
+    let original_start = first.address();
     let mut items = fallible::vec_with_capacity(instructions.len().saturating_add(1))?;
     for instruction in instructions {
-        fallible::push(&mut items, Item::classify(instruction, instructions, code, original_start)?)?;
+        fallible::push(
+            &mut items,
+            Item::classify(instruction, instructions, code, original_start)?,
+        )?;
     }
     let resume = Item {
         original: None,
@@ -55,13 +58,14 @@ pub fn relocate(code: &[u8], instructions: &[Instruction], new_address: u64, res
         fallible::push(&mut sizes, item.initial_size())?;
     }
     let mut offsets = fallible::vec_with_capacity(items.len())?;
-    let mut encoder = Encoder::new(64);
     for _pass in 0..MAX_LAYOUT_PASSES {
         offsets.clear();
         let mut offset = 0usize;
         for size in &sizes {
             fallible::push(&mut offsets, offset)?;
-            offset = offset.checked_add(*size).ok_or(Error::new(ErrorKind::Unrelocatable).at(original_start))?;
+            offset = offset
+                .checked_add(*size)
+                .ok_or(Error::new(ErrorKind::Unrelocatable).at(original_start))?;
         }
         let address_of = |offset: usize| {
             new_address
@@ -79,8 +83,9 @@ pub fn relocate(code: &[u8], instructions: &[Instruction], new_address: u64, res
                     .ok_or(Error::new(ErrorKind::InvalidArgument).at(original_start))
                     .and_then(|&offset| address_of(offset)),
             };
-            match item.encode(address_of(offset)?, resolve, &mut encoder) {
-                Ok(bytes) => {
+            let mut bytes = Vec::new();
+            match item.encode(address_of(offset)?, resolve, &mut bytes) {
+                Ok(()) => {
                     if bytes.len() != *size {
                         *size = bytes.len();
                         changed = true;
@@ -99,7 +104,7 @@ pub fn relocate(code: &[u8], instructions: &[Instruction], new_address: u64, res
             let mut map = fallible::vec_with_capacity(instructions.len())?;
             for (item, &offset) in items.iter().zip(&offsets) {
                 if let Some(original) = item.original {
-                    let from = original.ip().wrapping_sub(original_start) as u32;
+                    let from = original.address().wrapping_sub(original_start) as u32;
                     fallible::push(&mut map, (from, offset as u32))?;
                 }
             }
@@ -132,7 +137,8 @@ enum Kind {
     RipRelative,
     Jump(Target),
     Call(Target),
-    ConditionalJump(Target),
+    /// `jcc`, with the condition from its opcode.
+    ConditionalJump(Target, u8),
     /// `loop`, `loope`, `loopne`, `jecxz` and `jrcxz`, which exist only with an 8-bit displacement.
     CounterLoop(Target),
 }
@@ -146,41 +152,30 @@ struct Item<'a> {
 
 impl<'a> Item<'a> {
     fn classify(instruction: &Instruction, all: &[Instruction], code: &'a [u8], original_start: u64) -> Result<Self> {
-        let offset = instruction.ip().wrapping_sub(original_start) as usize;
+        let offset = instruction.address().wrapping_sub(original_start) as usize;
         let bytes = offset
             .checked_add(instruction.len())
             .and_then(|end| code.get(offset..end))
-            .ok_or(Error::new(ErrorKind::InvalidArgument).at(instruction.ip()))?;
+            .ok_or(Error::new(ErrorKind::InvalidArgument).at(instruction.address()))?;
         let unrelocatable = || {
             Error::new(ErrorKind::Unrelocatable)
-                .at(instruction.ip())
+                .at(instruction.address())
                 .with_instruction(bytes)
         };
 
-        let has_branch_operand = (0..instruction.op_count()).any(|operand| {
-            matches!(
-                instruction.op_kind(operand),
-                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
-            )
-        });
-        let (kind, form) = if has_branch_operand {
-            let target =
-                resolve_target(instruction.near_branch_target(), all, original_start).ok_or_else(unrelocatable)?;
-            if instruction.is_jmp_short_or_near() {
-                (Kind::Jump(target), Form::Short)
-            } else if instruction.is_call_near() {
-                (Kind::Call(target), Form::Near)
-            } else if instruction.is_jcc_short_or_near() {
-                (Kind::ConditionalJump(target), Form::Short)
-            } else if instruction.is_loop() || instruction.is_loopcc() || instruction.is_jcx_short() {
-                (Kind::CounterLoop(target), Form::Short)
-            } else {
-                return Err(unrelocatable());
+        let (kind, form) = match instruction.branch() {
+            Some(branch) => {
+                let target = resolve_target(branch.target, all, original_start).ok_or_else(unrelocatable)?;
+                match branch.kind {
+                    BranchKind::Jump => (Kind::Jump(target), Form::Short),
+                    BranchKind::Call => (Kind::Call(target), Form::Near),
+                    BranchKind::Conditional { condition } => (Kind::ConditionalJump(target, condition), Form::Short),
+                    BranchKind::CounterLoop => (Kind::CounterLoop(target), Form::Short),
+                    BranchKind::Xbegin => return Err(unrelocatable()),
+                }
             }
-        } else if instruction.is_ip_rel_memory_operand() {
-            (Kind::RipRelative, Form::Near)
-        } else {
-            (Kind::Copy, Form::Near)
+            None if instruction.rip_relative().is_some() => (Kind::RipRelative, Form::Near),
+            None => (Kind::Copy, Form::Near),
         };
         Ok(Item {
             original: Some(*instruction),
@@ -197,8 +192,10 @@ impl<'a> Item<'a> {
     fn upgrade(&mut self) -> Result<()> {
         let can_be_absolute = match self.kind {
             Kind::Copy => false,
-            Kind::RipRelative => self.original.is_some_and(|original| absolute_lea(&original).is_some()),
-            Kind::Jump(_) | Kind::Call(_) | Kind::ConditionalJump(_) | Kind::CounterLoop(_) => true,
+            Kind::RipRelative => self.original.is_some_and(|original| {
+                original.rip_relative().is_some() && original.lea().is_some_and(|lea| matches!(lea.size, 32 | 64))
+            }),
+            Kind::Jump(_) | Kind::Call(_) | Kind::ConditionalJump(..) | Kind::CounterLoop(_) => true,
         };
         self.form = match self.form {
             Form::Short => Form::Near,
@@ -206,7 +203,7 @@ impl<'a> Item<'a> {
             _ => {
                 let error = Error::new(ErrorKind::Unrelocatable).with_instruction(self.bytes);
                 return Err(match self.original {
-                    Some(original) => error.at(original.ip()),
+                    Some(original) => error.at(original.address()),
                     None => error,
                 });
             }
@@ -218,80 +215,69 @@ impl<'a> Item<'a> {
         &self,
         address: u64,
         resolve: impl Fn(Target) -> Result<u64>,
-        encoder: &mut Encoder,
-    ) -> core::result::Result<Vec<u8>, Failure> {
-        let mut out = Vec::new();
+        out: &mut Vec<u8>,
+    ) -> core::result::Result<(), Failure> {
         let after = |len: u64| address.checked_add(len).ok_or(Failure::DoesNotFit);
         match (self.kind, self.form) {
-            (Kind::Copy, _) => fallible::extend_from_slice(&mut out, self.bytes)?,
+            (Kind::Copy, _) => fallible::extend_from_slice(out, self.bytes)?,
 
             (Kind::RipRelative, Form::Absolute) => {
+                absolute_lea(&self.original.ok_or(Failure::DoesNotFit)?, out)?;
+            }
+            (Kind::RipRelative, _) => {
                 let original = self.original.ok_or(Failure::DoesNotFit)?;
-                let replacement = absolute_lea(&original).ok_or(Failure::DoesNotFit)?;
-                emit(encoder, &replacement, address, &mut out)?;
+                let operand = original.rip_relative().ok_or(Failure::DoesNotFit)?;
+                let end = after(self.bytes.len() as u64)?;
+                let displacement = rel32(end, operand.target)?;
+                fallible::extend_from_slice(out, self.bytes)?;
+                let at = usize::from(operand.displacement_offset);
+                out.get_mut(at..at.saturating_add(4))
+                    .ok_or(Failure::DoesNotFit)?
+                    .copy_from_slice(&displacement.to_le_bytes());
             }
-            (Kind::RipRelative, _) => emit(encoder, &self.original.ok_or(Failure::DoesNotFit)?, address, &mut out)?,
 
-            (Kind::Jump(target), Form::Short) => {
-                emit_branch(encoder, Code::Jmp_rel8_64, resolve(target)?, address, &mut out)?
-            }
-            (Kind::Jump(target), Form::Near) => {
-                emit_branch(encoder, Code::Jmp_rel32_64, resolve(target)?, address, &mut out)?
-            }
-            (Kind::Jump(target), Form::Absolute) => emit_absolute_jump(resolve(target)?, &mut out)?,
+            (Kind::Jump(target), Form::Short) => emit_short(0xEB, resolve(target)?, address, out)?,
+            (Kind::Jump(target), Form::Near) => emit_near(&[0xE9], resolve(target)?, address, out)?,
+            (Kind::Jump(target), Form::Absolute) => emit_absolute_jump(resolve(target)?, out)?,
 
             (Kind::Call(target), Form::Absolute) => {
                 // call [rip+2]; jmp +8; dq target
-                fallible::extend_from_slice(&mut out, &[0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x08])?;
-                fallible::extend_from_slice(&mut out, &resolve(target)?.to_le_bytes())?;
+                fallible::extend_from_slice(out, &[0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x08])?;
+                fallible::extend_from_slice(out, &resolve(target)?.to_le_bytes())?;
             }
-            (Kind::Call(target), _) => {
-                emit_branch(encoder, Code::Call_rel32_64, resolve(target)?, address, &mut out)?
-            }
+            (Kind::Call(target), _) => emit_near(&[0xE8], resolve(target)?, address, out)?,
 
-            (Kind::ConditionalJump(target), form) => {
-                let mut instruction = self.original.ok_or(Failure::DoesNotFit)?;
-                match form {
-                    Form::Short | Form::Near => {
-                        if form == Form::Short {
-                            instruction.as_short_branch();
-                        } else {
-                            instruction.as_near_branch();
-                        }
-                        instruction.set_near_branch64(resolve(target)?);
-                        emit(encoder, &instruction, address, &mut out)?;
-                    }
-                    Form::Absolute => {
-                        instruction.negate_condition_code();
-                        instruction.as_short_branch();
-                        instruction.set_near_branch64(after(2 + ABSOLUTE_JUMP_LEN)?);
-                        emit(encoder, &instruction, address, &mut out)?;
-                        emit_absolute_jump(resolve(target)?, &mut out)?;
-                    }
-                }
+            (Kind::ConditionalJump(target, condition), Form::Short) => {
+                emit_short(0x70 | condition, resolve(target)?, address, out)?
+            }
+            (Kind::ConditionalJump(target, condition), Form::Near) => {
+                emit_near(&[0x0F, 0x80 | condition], resolve(target)?, address, out)?
+            }
+            (Kind::ConditionalJump(target, condition), Form::Absolute) => {
+                // The inverted condition skips the absolute jump.
+                fallible::extend_from_slice(out, &[0x70 | (condition ^ 1), ABSOLUTE_JUMP_LEN as u8])?;
+                emit_absolute_jump(resolve(target)?, out)?;
             }
 
             (Kind::CounterLoop(target), Form::Short) => {
-                let mut instruction = self.original.ok_or(Failure::DoesNotFit)?;
-                instruction.set_near_branch64(resolve(target)?);
-                emit(encoder, &instruction, address, &mut out)?;
+                let end = after(self.bytes.len() as u64)?;
+                let displacement = rel8(end, resolve(target)?)?;
+                emit_counter_loop(self.bytes, displacement, out)?;
             }
             (Kind::CounterLoop(target), form) => {
                 // loop taken; jmp short not_taken; taken: jmp target; not_taken:
-                let mut instruction = self.original.ok_or(Failure::DoesNotFit)?;
-                let taken = after((instruction.len() as u64).saturating_add(2))?;
+                let taken = after((self.bytes.len() as u64).saturating_add(2))?;
                 let jump_len = if form == Form::Near { 5 } else { ABSOLUTE_JUMP_LEN };
-                instruction.set_near_branch64(taken);
-                emit(encoder, &instruction, address, &mut out)?;
-                fallible::extend_from_slice(&mut out, &[0xEB, jump_len as u8])?;
+                emit_counter_loop(self.bytes, 2, out)?;
+                fallible::extend_from_slice(out, &[0xEB, jump_len as u8])?;
                 if form == Form::Near {
-                    emit_branch(encoder, Code::Jmp_rel32_64, resolve(target)?, taken, &mut out)?;
+                    emit_near(&[0xE9], resolve(target)?, taken, out)?;
                 } else {
-                    emit_absolute_jump(resolve(target)?, &mut out)?;
+                    emit_absolute_jump(resolve(target)?, out)?;
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -314,55 +300,56 @@ pub(crate) const ABSOLUTE_JUMP_LEN: u64 = 14;
 /// Maps a branch target to an instruction of the block, or to an address outside it.
 /// Returns `None` for a target inside an instruction of the block.
 fn resolve_target(target: u64, all: &[Instruction], original_start: u64) -> Option<Target> {
-    let end = all.last().map_or(original_start, Instruction::next_ip);
+    let end = all.last().map_or(original_start, Instruction::next_address);
     if target < original_start || target >= end {
         return Some(Target::External(target));
     }
     all.iter()
-        .position(|instruction| instruction.ip() == target)
+        .position(|instruction| instruction.address() == target)
         .map(Target::Internal)
 }
 
-/// `mov reg, imm` loading the address a RIP-relative `lea` computes, or `None` if `instruction` is not such a `lea`.
-fn absolute_lea(instruction: &Instruction) -> Option<Instruction> {
-    let address = instruction.ip_rel_memory_address();
-    match instruction.code() {
-        Code::Lea_r64_m => Instruction::with2(Code::Mov_r64_imm64, instruction.op0_register(), address).ok(),
-        // A 32-bit lea keeps the low 32 bits of the address.
-        Code::Lea_r32_m => Instruction::with2(Code::Mov_r32_imm32, instruction.op0_register(), address as u32).ok(),
-        _ => None,
-    }
+/// The 8-bit displacement from `end` to `target`, if it reaches.
+fn rel8(end: u64, target: u64) -> core::result::Result<i8, Failure> {
+    Displacement::Rel8
+        .between(end, target)
+        .map(|displacement| displacement as i8)
+        .ok_or(Failure::DoesNotFit)
 }
 
-fn emit(
-    encoder: &mut Encoder,
-    instruction: &Instruction,
-    address: u64,
-    out: &mut Vec<u8>,
-) -> core::result::Result<(), Failure> {
-    encoder.encode(instruction, address).map_err(|_| Failure::DoesNotFit)?;
-    fallible::extend_from_slice(out, &encoder.take_buffer())?;
+/// The 32-bit displacement from `end` to `target`, if it reaches.
+fn rel32(end: u64, target: u64) -> core::result::Result<i32, Failure> {
+    Displacement::Rel32
+        .between(end, target)
+        .map(|displacement| displacement as i32)
+        .ok_or(Failure::DoesNotFit)
+}
+
+/// A two-byte branch: `opcode`, then an 8-bit displacement.
+fn emit_short(opcode: u8, target: u64, address: u64, out: &mut Vec<u8>) -> core::result::Result<(), Failure> {
+    let end = address.checked_add(2).ok_or(Failure::DoesNotFit)?;
+    let displacement = rel8(end, target)?;
+    fallible::extend_from_slice(out, &[opcode, displacement as u8])?;
     Ok(())
 }
 
-fn emit_branch(
-    encoder: &mut Encoder,
-    code: Code,
-    target: u64,
-    address: u64,
-    out: &mut Vec<u8>,
-) -> core::result::Result<(), Failure> {
-    let (reach, len) = if matches!(code, Code::Jmp_rel8_64) {
-        (Displacement::Rel8, 2)
-    } else {
-        (Displacement::Rel32, 5)
-    };
-    let end = address.checked_add(len).ok_or(Failure::DoesNotFit)?;
-    if !reach.reaches(end, target) {
-        return Err(Failure::DoesNotFit);
-    }
-    let instruction = Instruction::with_branch(code, target).map_err(|_| Failure::DoesNotFit)?;
-    emit(encoder, &instruction, address, out)
+/// A branch of `opcode`, then a 32-bit displacement.
+fn emit_near(opcode: &[u8], target: u64, address: u64, out: &mut Vec<u8>) -> core::result::Result<(), Failure> {
+    let end = address
+        .checked_add((opcode.len() as u64).saturating_add(4))
+        .ok_or(Failure::DoesNotFit)?;
+    let displacement = rel32(end, target)?;
+    fallible::extend_from_slice(out, opcode)?;
+    fallible::extend_from_slice(out, &displacement.to_le_bytes())?;
+    Ok(())
+}
+
+/// The original bytes of a counter loop, with its 8-bit displacement, the last byte, replaced.
+fn emit_counter_loop(bytes: &[u8], displacement: i8, out: &mut Vec<u8>) -> core::result::Result<(), Failure> {
+    let (_, prefix_and_opcode) = bytes.split_last().ok_or(Failure::DoesNotFit)?;
+    fallible::extend_from_slice(out, prefix_and_opcode)?;
+    fallible::push(out, displacement as u8)?;
+    Ok(())
 }
 
 fn emit_absolute_jump(target: u64, out: &mut Vec<u8>) -> Result<()> {
@@ -370,10 +357,35 @@ fn emit_absolute_jump(target: u64, out: &mut Vec<u8>) -> Result<()> {
     fallible::extend_from_slice(out, &target.to_le_bytes())
 }
 
+/// Writes `mov reg, imm` loading the address a RIP-relative `lea` computes.
+/// Fails with [`Failure::DoesNotFit`] if `instruction` is not a 32-bit or 64-bit RIP-relative `lea`.
+fn absolute_lea(instruction: &Instruction, out: &mut Vec<u8>) -> core::result::Result<(), Failure> {
+    let (Some(lea), Some(operand)) = (instruction.lea(), instruction.rip_relative()) else {
+        return Err(Failure::DoesNotFit);
+    };
+    let extension = lea.register >> 3 & 1;
+    let opcode = 0xB8 | (lea.register & 7);
+    match lea.size {
+        64 => {
+            fallible::extend_from_slice(out, &[0x48 | extension, opcode])?;
+            fallible::extend_from_slice(out, &operand.target.to_le_bytes())?;
+        }
+        32 => {
+            if extension != 0 {
+                fallible::push(out, 0x41)?;
+            }
+            fallible::push(out, opcode)?;
+            // A 32-bit lea keeps the low 32 bits of the address.
+            fallible::extend_from_slice(out, &(operand.target as u32).to_le_bytes())?;
+        }
+        _ => return Err(Failure::DoesNotFit),
+    }
+    Ok(())
+}
+
 fn encode_jump_alone(address: u64, target: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut encoder = Encoder::new(64);
-    match emit_branch(&mut encoder, Code::Jmp_rel32_64, target, address, &mut out) {
+    match emit_near(&[0xE9], target, address, &mut out) {
         Ok(()) => Ok(out),
         Err(Failure::Error(error)) => Err(error),
         Err(Failure::DoesNotFit) => {
@@ -388,7 +400,7 @@ fn encode_jump_alone(address: u64, target: u64) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::decode_covering;
-    use iced_x86::{ConditionCode, Decoder, DecoderOptions, Mnemonic, Register};
+    use iced_x86::{Code, ConditionCode, Decoder, DecoderOptions, Instruction as IcedInstruction, Mnemonic, Register};
 
     const ORIGINAL: u64 = 0x7FF6_1000_0000;
     const NEAR: u64 = ORIGINAL - 0x1000_0000;
@@ -396,14 +408,14 @@ mod tests {
 
     fn relocate_bytes(code: &[u8], min_len: usize, new_address: u64) -> Result<(Relocated, Vec<Instruction>)> {
         let instructions = decode_covering(code, ORIGINAL, min_len)?;
-        let resume = instructions.last().unwrap().next_ip();
+        let resume = instructions.last().unwrap().next_address();
         relocate(code, &instructions, new_address, resume).map(|relocated| (relocated, instructions))
     }
 
     /// Decodes relocated code, skipping the 8-byte targets stored after absolute jumps and calls.
-    fn decode_all(code: &[u8], address: u64) -> Vec<Instruction> {
+    fn decode_all(code: &[u8], address: u64) -> Vec<IcedInstruction> {
         let mut decoder = Decoder::with_ip(64, code, address, DecoderOptions::NONE);
-        let mut out: Vec<Instruction> = Vec::new();
+        let mut out: Vec<IcedInstruction> = Vec::new();
         while decoder.can_decode() {
             let instruction = decoder.decode();
             assert!(

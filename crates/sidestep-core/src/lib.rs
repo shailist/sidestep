@@ -33,6 +33,7 @@ pub mod fallible;
 pub mod function;
 pub mod memory;
 pub mod near;
+pub mod once;
 pub mod os;
 pub mod patch;
 pub mod transaction;

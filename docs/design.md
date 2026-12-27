@@ -259,14 +259,36 @@ Two separate copies of the library in one process do not share the lock.
 ## Relocating Instructions on x64
 
 The relocator copies the instructions the patch overwrites into the trampoline and rewrites any whose meaning depends on their address.
-It decodes and encodes with iced-x86 for now.
-iced-x86 does not fit the rule that sidestep never panics (Q32):
-a static library built with it had about 230 calls that can reach the panic handler,
-most of them in iced-x86's decoder tables and encoder.
-sidestep will replace it with its own decoder and encoder (Q36).
-A generator reads the instruction table that iced-x86 publishes under the MIT licence and emits static tables,
-and a decoder and encoder written by hand read them without panicking.
-iced-x86 stays only as an oracle in the tests.
+sidestep decodes and encodes x64 with its own code (Q36).
+iced-x86 did both until the C interface existed,
+but a static library built with it had about 230 calls that can reach the panic handler,
+most of them in iced-x86's decoder tables and encoder, which breaks the rule that sidestep never panics (Q32).
+
+The decoder finds what the relocator needs and no more:
+each instruction's length, its flow control, its branch target, its RIP-relative address, and whether it is `lea`.
+Its tables come from `InstructionDefs.txt`, the description of every x86 encoding that iced-x86 publishes under the MIT licence.
+`sidestep-x64-generator` reduces each encoding to the fields that decide those answers and whether the encoding is valid,
+and writes them as Rust source, which is checked in (Q45).
+Those tables cover legacy, VEX, EVEX, XOP and 3DNow! encodings (Q44).
+
+The decoder accepts an instruction only if iced-x86 decodes it the same way (Q43).
+It may reject more, and it does where matching iced-x86 would take extra rules for encodings that hooks do not meet:
+a `66` prefix on a branch, whose length differs between Intel and AMD processors;
+a REX prefix that is not right before the opcode;
+`F2` or `F3` on an opcode whose other encodings use them as mandatory prefixes;
+EVEX field combinations that compilers do not emit;
+and encodings, such as `vgatherdps`, whose validity depends on register numbers.
+Differential tests check the rule on random bytes and on every instruction in the code of six system libraries.
+Two billion random instructions found no disagreement,
+and the decoder accepts all but 25 of the 1.65 million instructions that iced-x86 decodes in those libraries.
+Of those 25, 22 have a REX prefix before another prefix, and 3 put `66` on a branch;
+they look like data inside the code sections, such as the byte sequence `42 43 44 … 4F 50`.
+
+Encoding needs no tables.
+The relocator writes the few branch forms in the table below and patches displacements in copied bytes.
+For the entry code of context hooks, a small assembler writes the instructions,
+and a test compares its output byte for byte with what iced-x86's assembler writes.
+iced-x86 remains a dependency of the tests only.
 
 | Original instruction | Rewritten as |
 |---|---|
@@ -299,7 +321,8 @@ All library crates are `no_std` and use only `core` and `alloc`.
 They call Windows only through the system-call strategy, never through `std` or kernel32.
 The static library for C and C++ comes from the `sidestep-c` crate.
 It adds two things to the C interface: a global allocator over a private heap (`PrivateHeap`), and a panic handler.
-That handler is a last resort that should never run: it ends the process with `__fastfail`, so nothing unwinds across the C ABI.
+Nothing calls that handler, and a test checks that the linker drops it (see Verification);
+if it ever ran, it would end the process with `__fastfail`, so nothing unwinds across the C ABI.
 Rust callers who use the crates directly keep their own allocator and panic settings.
 
 ## Interfaces
@@ -370,7 +393,8 @@ It moves to C++20 only if C++20 turns out to give a clear advantage, such as con
 | Crate | Contents | Depends on |
 |---|---|---|
 | `sidestep-core` | Transactions, plans, strategy traits, the hook model and errors, plus the two built-in strategies that need nothing but the system-call strategy: `NearPool` and `PlainWrite`. No architecture or OS code. | `spin`, for locks that work without `std` |
-| `sidestep-x64` | Decoding, relocation, and stub and patch generation for x64. | core, iced-x86 |
+| `sidestep-x64` | Decoding, relocation, and stub and patch generation for x64. | core; iced-x86 in tests |
+| `sidestep-x64-generator` | Generates the x64 decoder's tables from iced-x86's instruction definitions, which it holds with their licence. Run by hand. | |
 | `sidestep-windows` | Memory, threads, system calls and the thread-safety protocols. | core |
 | `sidestep` | The public Rust crate: wires in the defaults for the current target. | all three above |
 | `sidestep-ffi` | The C interface: the `extern "C"` functions and the types of the C header, which cbindgen generates as `include/sidestep.h`. | sidestep |
@@ -387,7 +411,7 @@ Formal verification targets the parts where a proof is cheap and a bug is costly
 - **Kani** proofs for:
   address and displacement arithmetic (reachability, overflow, overlapping ranges);
   patch-layout rules;
-  relocation planning on sidestep's own instruction model, with iced-x86's decoder trusted;
+  relocation planning on sidestep's own instruction model, with the decoder trusted;
   and the absence of panics at the C ABI.
   Kani runs on Linux and macOS, so these proofs run in a Linux CI job and locally under WSL.
   For that to work, the pure crates (`sidestep-core`, and the planning parts of `sidestep-x64`) are kept free of OS code.
@@ -397,13 +421,20 @@ Formal verification targets the parts where a proof is cheap and a bug is costly
 
 Testing covers what proofs cannot:
 
+- Differential testing of the decoder against iced-x86's decoder:
+  random bytes, every legacy opcode and ModRM byte under 16 prefix combinations, random VEX, EVEX and XOP fields,
+  and the code of system libraries.
+  Every instruction the decoder accepts must decode the same way in iced-x86.
+
 - Differential testing of the relocator in the Unicorn CPU emulator: run each original instruction block and its relocated copy from many random register and memory states, and compare the results.
 - A corpus of real prologues (ntdll, kernel32, vcruntime, and large third-party programs) run through the planner.
 - In-process stress tests that install, pause, resume and remove hooks while other threads call the targets in tight loops.
 - Builds of the C++ wrapper with the v142 and v143 toolsets.
 - A link-map check that the static library has no path to the panic handler.
-  It links the library into a test program with `/OPT:REF /MAP`, which drops unreachable code,
-  and fails if the map still contains `rust_begin_unwind`.
+  A test in `sidestep-c-tests` builds the library in release, links it into a C program with `/OPT:REF /MAP`,
+  which drops unreachable code, and fails if the map still contains `rust_begin_unwind`.
+  `spin::Once` checks whether its initializer panicked, and that check alone kept the handler,
+  so sidestep has its own `Once`.
   The check has to read the map because MSVC reports unresolved symbols even in code that `/OPT:REF` later drops.
 
 ## Open Questions
@@ -463,4 +494,7 @@ Testing covers what proofs cannot:
 | Q39 | In C option structures, zero means the default. A field whose zero is also a meaningful value, such as `max_jumps_followed`, counts only when its bit is set in `flags`. |
 | Q40 | `sidestep_commit` with null or zeroed options uses suspend and relocate on every thread. |
 | Q41 | `sidestep_prepare` and `sidestep_commit` take the address of the caller's pointer and set it to null when they free the object, so the variable always says whether the caller still owns it. |
+| Q43 | The decoder accepts an instruction only if iced-x86 decodes it with the same length, flow control, branch target and RIP-relative address. It may reject more. Differential tests on random bytes and on system libraries check this. |
+| Q44 | The decoder covers legacy, VEX, EVEX (with maps 5 and 6), XOP and 3DNow! encodings. It leaves out MVEX and the other Knights Corner encodings, and those iced-x86 decodes only with a decoder option. |
+| Q45 | A generator crate, run by hand, writes the decoder's tables, which are checked in. A test fails when they are out of date. iced-x86's `InstructionDefs.txt` and its licence are kept next to the generator. |
 | Open question | Reading a running thread's registers with `NtGetContextThread` gives consistent instruction starts: 20,000 reads of a thread in a three-instruction loop all landed on one of its three instructions (Windows 11 build 26300). `SpinGate` and `ExceptionGate` depend on this. |

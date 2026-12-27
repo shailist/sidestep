@@ -1,8 +1,9 @@
 //! The static library that C and C++ programs link: sidestep's C interface,
 //! with a global allocator over a private heap and a panic handler that ends the process.
 //!
-//! sidestep never panics, so the panic handler is a last resort.
-//! Until sidestep has its own x64 decoder, iced-x86's internal checks can still reach it.
+//! sidestep never panics, so nothing calls the panic handler,
+//! and a test in `sidestep-c-tests` checks that the linker drops it.
+//! Rust still requires a `no_std` library to define one.
 
 #![no_std]
 
