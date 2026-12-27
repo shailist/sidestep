@@ -48,10 +48,13 @@ VERSIONS = [
 ]
 VERSION_INDEX = {name: index for index, (name, _) in enumerate(VERSIONS)}
 SHAPES = ["Rel32", "ShortJumpToPadding", "Absolute14", "IndirectSlot"]
-PROTOCOLS = ["SuspendAndRelocate", "SpinGate", "ExceptionGate"]
+PROTOCOLS = ["SuspendAndRelocate", "SpinGate", "ExceptionGate", "AtomicWrite"]
+# One column per protocol and shape, at protocol * len(SHAPES) + shape, as the probe writes them.
+COLUMNS = len(PROTOCOLS) * len(SHAPES)
 X64 = 34404
 USER_AGENT = "sidestep-hook-safety"
-# Functions the method windows may show, in order of preference: the first one every column accepts is used.
+# Functions the method windows may show, in order of preference:
+# the first one that every shape plans and both gates accept is used.
 LISTING_CANDIDATES = ["NtCreateFile", "NtOpenFile", "NtQueryInformationProcess"]
 
 
@@ -298,11 +301,11 @@ class Aggregate:
         return f"{self.resolve_module(library, importer)}!{function}"
 
     def cell_counts(self, key, version, depth=0):
-        """For each of the 4 option sets and 12 columns, a Counter of reason ids over the builds of `version`."""
+        """For each of the 4 option sets and every column, a Counter of reason ids over the builds of `version`."""
         memo = (key, version)
         if memo in self.cells:
             return self.cells[memo]
-        result = [[Counter() for _ in range(12)] for _ in range(4)]
+        result = [[Counter() for _ in range(COLUMNS)] for _ in range(4)]
         for outcome, count in self.builds.get(key, {}).get(version, {}).items():
             if outcome[0] == "forward":
                 self.merge_target(result, outcome[1], version, depth, count, None)
@@ -326,7 +329,7 @@ class Aggregate:
         cells = None
         if depth < 8 and key in self.builds and version in self.builds[key] and not name.startswith("#"):
             cells = self.cell_counts(key, version, depth + 1)
-        places = [only] if only else [(combo, column) for combo in range(4) for column in range(12)]
+        places = [only] if only else [(combo, column) for combo in range(4) for column in range(COLUMNS)]
         for combo, column in places:
             if cells is None:
                 result[combo][column][self.reasons.id(f"unresolved;{target}")] += count
@@ -363,8 +366,7 @@ def aggregate(builds, results, api_sets):
         parts = text.split(";")
         if parts[0] == "error":
             kinds[parts[1]] = parts[2]
-            text = ";".join(parts[:2] + parts[3:])
-        reasons.append(text)
+        reasons.append(without_description(text))
     return {
         "kinds": kinds,
         "reasons": reasons,
@@ -444,21 +446,31 @@ def main():
     return 0
 
 
+def without_description(outcome):
+    """An outcome without its error kind's description, which the page keeps once per kind."""
+    parts = outcome.split(";")
+    return ";".join(parts[:2] + parts[3:]) if parts[0] == "error" else outcome
+
+
 def listings(build, results):
-    """The method windows' listings, on the first candidate function that every column accepts in `build`."""
+    """The method windows' listings, on the first candidate function in `build` that every shape plans
+    and both gates accept, with what AtomicWrite says of each shape's patch."""
     result = json.loads((results / build.module / f"{build.sha256}.json").read_text(encoding="utf-8"))
-    accepted = {
-        function["name"]
+    gates = range(len(SHAPES) * PROTOCOLS.index("ExceptionGate") + len(SHAPES))
+    atomic = range(len(SHAPES) * PROTOCOLS.index("AtomicWrite"), len(SHAPES) * (PROTOCOLS.index("AtomicWrite") + 1))
+    outcomes = {
+        function["name"]: [result["strings"][s] for s in result["vectors"][function["combos"][0]]]
         for function in result["functions"]
-        if "combos" in function and all(result["strings"][s] == "ok" for s in result["vectors"][function["combos"][0]])
+        if "combos" in function
     }
     for name in LISTING_CANDIDATES:
-        if name in accepted:
+        if name in outcomes and all(outcomes[name][column] == "ok" for column in gates):
             completed = subprocess.run(
                 [str(PROBE), "listings", str(build.dll), build.module, name], capture_output=True, text=True, check=True
             )
             listing = json.loads(completed.stdout)
             listing["build"] = build.file_version
+            listing["atomic_write"] = [without_description(outcomes[name][column]) for column in atomic]
             return listing
     return None
 

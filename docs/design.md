@@ -42,7 +42,7 @@ In scope:
 
 - Windows, user mode, x64 processes.
 - Two hook types: **detours** (replace a function, call the original through a trampoline) and **context hooks** (run a callback with the registers of the interrupted code at any instruction).
-- Four patch shapes and four thread-safety protocols, listed under Strategies.
+- Four patch shapes and five thread-safety protocols, listed under Strategies.
 
 Designed for, but not built in the first version:
 
@@ -247,6 +247,7 @@ Removal uses the same protocols in reverse.
 | `SuspendAndRelocate` | Suspends other threads until a full pass finds none left, moves any thread whose instruction pointer is inside overwritten bytes to the matching instruction in the trampoline, writes the patches, then resumes the threads. On removal, threads in the trampoline stay there, because it stays allocated, and a thread on a padding jump moves to the stub. | Suspends every other thread by default; the caller may name threads to suspend or to ignore. Touches every suspended thread's context. |
 | `SpinGate` | Atomically writes a 2-byte jump to itself (`EB FE`) at the target, so arriving threads loop there. Waits until it has seen every thread outside the rest of the overwritten bytes, writes those bytes, then atomically replaces the gate with the start of the patch. | Suspends nothing and raises no exceptions. Needs a first instruction of at least 2 bytes, whose first 2 bytes lie in one cache line. Gives up after a timeout (1 second by default) and removes the gates. |
 | `ExceptionGate` | The same steps as `SpinGate`, with a 1-byte `hlt` as the gate; a vectored exception handler sends threads that hit it to the trampoline. | Works on 1-byte first instructions, and gated threads do not spin. Needs a process-wide exception handler and a lock-free table of gates. Anti-cheat products may watch exceptions. |
+| `AtomicWrite` | Writes each patch in one `lock cmpxchg` of 1 to 8 bytes, so a thread runs either the whole old first instruction or the whole patch. A padding jump or slot is written before the patch that leads to it; a removal restores it once every other thread has been seen off it. | Suspends nothing, gates nothing, and reads no thread's registers except for that wait. The patch may replace only the first instruction (Q76): every old byte after it must be `int3`. It must be at most 8 bytes within one cache line, so it suits `ShortJumpToPadding`, and `Rel32` on a first instruction of 5 bytes or more. |
 
 Before a commit writes anything, it asks the protocol to check the writes, and a refusal gives the plan back (Q66).
 `SpinGate` refuses to gate code that the system-call strategy runs, as `SystemCalls::runs_code_in` reports it (Q63):
@@ -265,7 +266,19 @@ On Windows 11 build 26300, it covers 218 of ntdll's 2,513 exported functions.
 Calls through registers are not followed, so the code other vectored handlers run is not covered.
 sidestep registers its own handler first, so another handler runs before it only if it registers later and also asks to be first.
 
-The models in `verification/tla` check the three coordinated protocols and the exception handler, and list what they assume.
+`AtomicWrite` rests on the premise `SpinGate`'s gate already uses:
+one store within a cache line is atomic, and a thread that starts an instruction sees all of its old bytes or all of its new ones.
+Windows hot patching replaces a function's 2-byte first instruction the same way
+([Raymond Chen](https://devblogs.microsoft.com/oldnewthing/20221109-00/?p=107373)).
+Intel's manual asks the thread that runs modified code to execute a serializing instruction first,
+and some Intel processors have errata about code modified without that step
+([JDK-8223613](https://bugs.openjdk.org/browse/JDK-8223613) cites one);
+the gates' swaps and `AtomicWrite` both do without it.
+A removal with a padding jump restores the first instruction, waits until it has seen every thread off the jump, then restores the padding (Q78);
+if a thread stays past the timeout, it writes the patch back and fails.
+The neighbouring bytes a store covers are rewritten with the values they hold, and the store retries if another writer changes them first.
+
+The models in `verification/tla` check the four protocols other than `PlainWrite`, and the exception handler, and list what they assume.
 These findings shaped the code:
 
 - `SuspendAndRelocate` assumes no thread is created between its last enumeration pass and the end of the write.
@@ -281,11 +294,14 @@ These findings shaped the code:
   In about 1 run in 26, the stress tests crashed this way, and `GateHandler.tla` finds the crash in the earlier handler.
 - A removal restores a padding jump while a thread may be on it.
   The gates therefore wait until no thread is on the padding jump, and suspend-and-relocate moves such a thread to the stub, where the jump would have taken it.
-  `Gate.tla` and `SuspendAndRelocate.tla` check removals with a padding jump,
+  `Gate.tla`, `SuspendAndRelocate.tla` and `AtomicWrite.tla` check removals with a padding jump,
   and their `Broken` configurations, which skip that wait or move, run the restored `int3`.
   With the wait and the move removed from the code, the padding stress tests crashed with a breakpoint exception in 2 of 5 runs;
   with them in place, 40 runs passed.
-- Every protocol but `PlainWrite` reads other threads' registers during the commit, and the read waits until the thread runs.
+  `AtomicWrite`'s padding stress test passes even without its wait, because the padding is restored within nanoseconds of the first store.
+  A test that parks a thread on the padding jump fails without the wait, and passes with it.
+- Every protocol but `PlainWrite` and `AtomicWrite` reads other threads' registers during the commit,
+  and so does `AtomicWrite` when it restores a padding jump or slot; the read waits until the thread runs.
   A thread that is ready but preempted answers only when it next gets a processor.
   On a 20-processor machine, reading one busy thread's registers took 11 µs on average with 10 busy threads,
   and 3 ms on average, up to 29 ms, with 40.
@@ -503,7 +519,7 @@ Formal verification targets the parts where a proof is cheap and a bug is costly
   and the absence of panics at the C ABI.
   Kani runs on Linux and macOS, so these proofs run in a Linux CI job and locally under WSL.
   For that to work, the pure crates (`sidestep-core`, and the planning parts of `sidestep-x64`) are kept free of OS code.
-- **TLA+** models of the three coordinated thread-safety protocols, for installs and for removals that restore a padding jump, and of the pause switch, written before their code.
+- **TLA+** models of the four thread-safety protocols other than `PlainWrite`, for installs and for removals that restore a padding jump, and of the pause switch, written before their code.
   The CPU's behaviour when one thread modifies code another thread runs is an assumption of these models, stated explicitly, never a result.
 - **loom** for sidestep's own atomics, and **Miri** on the pure crates.
 
@@ -616,4 +632,7 @@ Testing covers what proofs cannot:
 | Q72 | In the page's dark theme, a verdict cell is a dark fill of its status hue with the glyph in the hue. |
 | Q73 | The page's links take the text color with a faint underline. |
 | Q74 | The page's function view shows a card per column: its version strip, then one line per reason with the versions it covers. |
-| Open question | Reading a running thread's registers with `NtGetContextThread` gives consistent instruction starts: 20,000 reads of a thread in a three-instruction loop all landed on one of its three instructions (Windows 11 build 26300). `SpinGate` and `ExceptionGate` depend on this. |
+| Q76 | A fifth protocol writes each patch in one store, and the hook-safety page shows it; it refuses a patch that goes beyond the target's first instruction. |
+| Q77 | It is called `AtomicWrite`. |
+| Q78 | `AtomicWrite` restores a padding jump or slot only once every other thread has been seen off it, and writes the patch back on a timeout. |
+| Open question | Reading a running thread's registers with `NtGetContextThread` gives consistent instruction starts: 20,000 reads of a thread in a three-instruction loop all landed on one of its three instructions (Windows 11 build 26300). `SpinGate`, `ExceptionGate` and `AtomicWrite`'s wait on removal depend on this. |

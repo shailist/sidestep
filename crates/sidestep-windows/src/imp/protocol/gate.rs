@@ -122,14 +122,14 @@ pub(super) fn range(write: &PatchWrite) -> AddressRange {
     }
 }
 
-fn restore_protections(system: &dyn SystemCalls, writes: &[PatchWrite], old: &[Protection]) {
+pub(super) fn restore_protections(system: &dyn SystemCalls, writes: &[PatchWrite], old: &[Protection]) {
     for (write, &protection) in writes.iter().zip(old) {
         // The code is correct either way; a failure only leaves the page writable.
         let _ = system.protect(range(write), protection);
     }
 }
 
-fn finish(system: &dyn SystemCalls, writes: &[PatchWrite], old: &[Protection]) {
+pub(super) fn finish(system: &dyn SystemCalls, writes: &[PatchWrite], old: &[Protection]) {
     restore_protections(system, writes, old);
     for write in writes {
         let _ = system.flush_instruction_cache(range(write));
@@ -161,7 +161,7 @@ unsafe fn store_atomically(address: u64, bytes: &[u8]) {
 /// Waits until every thread other than the caller has been seen outside the bytes after each write's first instruction.
 ///
 /// A thread seen outside cannot go back in: the only way in is through a gated first instruction.
-fn wait_until_clear(system: &dyn SystemCalls, writes: &[PatchWrite], timeout: Duration) -> Result<()> {
+pub(super) fn wait_until_clear(system: &dyn SystemCalls, writes: &[PatchWrite], timeout: Duration) -> Result<()> {
     let deadline = system.now().saturating_add((timeout.as_nanos() / 100) as u64);
     let me = system.current_thread_id();
     let mut current = system.next_thread(None)?;

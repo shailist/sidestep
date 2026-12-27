@@ -364,6 +364,20 @@ struct exception_gate {
     }
 };
 
+// Writes each patch in one store, with no gate and no suspended thread.
+// The patch may replace only the target's first instruction, and must be at most 8 bytes within one cache line.
+// The timeout bounds the wait for threads to leave a padding jump or slot that a removal restores;
+// zero means the default, 1 second.
+struct atomic_write {
+    std::chrono::milliseconds timeout{0};
+
+    operator sidestep_commit_options() const noexcept {
+        sidestep_commit_options options = detail::commit_options(SIDESTEP_PROTOCOL_ATOMIC_WRITE);
+        options.timeout_milliseconds = detail::milliseconds(timeout);
+        return options;
+    }
+};
+
 // Writes the patches with no coordination. Safe only when no other thread can run the targets.
 struct plain_write {
     operator sidestep_commit_options() const noexcept {

@@ -8,8 +8,8 @@
 
 use core::hint::black_box;
 use sidestep::{
-    Absolute14, ContextHook, ContextHooks, Detour, ErrorKind, ExceptionGate, IndirectSlot, InstallOptions, NearPool,
-    NtdllExports, ShortJumpToPadding, Sidestep, SpinGate, SuspendAndRelocate, ThreadSafety, Transaction,
+    Absolute14, AtomicWrite, ContextHook, ContextHooks, Detour, ErrorKind, ExceptionGate, IndirectSlot, InstallOptions, NearPool,
+    NtdllExports, ShortJumpToPadding, Sidestep, SpinGate, SuspendAndRelocate, SystemCalls, ThreadSafety, Transaction,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -128,6 +128,50 @@ core::arch::global_asm!(
     "    nop",
     "    nop",
     "    ret",
+    // Targets for AtomicWrite: a 7-byte first instruction, `lea eax, [rcx + rdx + 0]` with a 32-bit displacement,
+    // which a 5-byte or 6-byte patch replaces whole, at the start of a cache line.
+    ".balign 64",
+    ".globl sidestep_atomic_rel32",
+    "sidestep_atomic_rel32:",
+    "    .byte 0x8D, 0x84, 0x11, 0x00, 0x00, 0x00, 0x00",
+    "    ret",
+    ".balign 64",
+    ".globl sidestep_atomic_slot",
+    "sidestep_atomic_slot:",
+    "    .byte 0x8D, 0x84, 0x11, 0x00, 0x00, 0x00, 0x00",
+    "    ret",
+    ".balign 16",
+    "    .space 8, 0xCC",
+    ".globl sidestep_atomic_padding",
+    "sidestep_atomic_padding:",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    nop",
+    "    nop",
+    "    ret",
+    ".balign 16",
+    "    .space 8, 0xCC",
+    ".globl sidestep_atomic_parked",
+    "sidestep_atomic_parked:",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    nop",
+    "    nop",
+    "    ret",
+    // Two of them, for Absolute14's 14 bytes.
+    ".balign 64",
+    ".globl sidestep_atomic_long",
+    "sidestep_atomic_long:",
+    "    .byte 0x8D, 0x84, 0x11, 0x00, 0x00, 0x00, 0x00",
+    "    .byte 0x8D, 0x84, 0x11, 0x00, 0x00, 0x00, 0x00",
+    "    ret",
+    // The same instruction 4 bytes before the end of a cache line, so a 5-byte patch would cross it.
+    ".balign 64",
+    "    .space 60, 0xCC",
+    ".globl sidestep_atomic_split",
+    "sidestep_atomic_split:",
+    "    .byte 0x8D, 0x84, 0x11, 0x00, 0x00, 0x00, 0x00",
+    "    ret",
 );
 
 type Binary = unsafe extern "C" fn(i32, i32) -> i32;
@@ -147,6 +191,12 @@ unsafe extern "C" {
     fn sidestep_stress_padding_exception(a: i32, b: i32) -> i32;
     fn sidestep_stress_absolute(a: i32, b: i32) -> i32;
     fn sidestep_stress_indirect(a: i32, b: i32) -> i32;
+    fn sidestep_atomic_rel32(a: i32, b: i32) -> i32;
+    fn sidestep_atomic_slot(a: i32, b: i32) -> i32;
+    fn sidestep_atomic_padding(a: i32, b: i32) -> i32;
+    fn sidestep_atomic_parked(a: i32, b: i32) -> i32;
+    fn sidestep_atomic_long(a: i32, b: i32) -> i32;
+    fn sidestep_atomic_split(a: i32, b: i32) -> i32;
 }
 
 fn hooks() -> &'static Sidestep {
@@ -487,4 +537,124 @@ fn indirect_slot_under_suspend_and_relocate() {
     assert_both_ran(stress_shaped(target, &INDIRECT, indirect_detour, &protocol, |options| {
         options.patch_shape(&IndirectSlot);
     }));
+}
+
+detour_times_ten!(ATOMIC_REL32, atomic_rel32_detour);
+detour_times_ten!(ATOMIC_SLOT, atomic_slot_detour);
+detour_times_ten!(ATOMIC_PADDING, atomic_padding_detour);
+detour_times_ten!(ATOMIC_REFUSED, atomic_refused_detour);
+
+#[test]
+fn atomic_write_under_load() {
+    let target = sidestep_atomic_rel32 as Binary;
+    assert_both_ran(stress(target, &ATOMIC_REL32, atomic_rel32_detour, &AtomicWrite::new()));
+}
+
+#[test]
+fn indirect_slot_under_atomic_write() {
+    let target = sidestep_atomic_slot as Binary;
+    assert_both_ran(stress_shaped(target, &ATOMIC_SLOT, atomic_slot_detour, &AtomicWrite::new(), |options| {
+        options.patch_shape(&IndirectSlot);
+    }));
+}
+
+// Removal restores the padding after the short jump is gone, while callers may still be on the padding jump.
+#[test]
+fn short_jump_to_padding_under_atomic_write() {
+    let target = sidestep_atomic_padding as Binary;
+    let protocol = AtomicWrite::new();
+    assert_both_ran(stress_shaped(target, &ATOMIC_PADDING, atomic_padding_detour, &protocol, padding_before(target)));
+}
+
+/// Plans a detour on `target` with the options `configure` sets, and checks that `AtomicWrite` refuses to commit it.
+fn assert_atomic_write_refuses(target: Binary, configure: impl Fn(&mut InstallOptions)) {
+    let mut transaction = hooks().transaction();
+    // SAFETY: as in `stress`.
+    configure(unsafe { transaction.install(&ATOMIC_REFUSED, target, atomic_refused_detour) }.unwrap());
+    let failure = transaction
+        .prepare()
+        .unwrap()
+        .commit(&AtomicWrite::new())
+        .expect_err("AtomicWrite refuses the patch");
+    assert_eq!(failure.error.kind(), ErrorKind::Unsupported);
+    assert_eq!(failure.error.address(), Some(target as usize as u64));
+    assert!(failure.plan.is_some(), "the plan is still valid");
+    assert!(!ATOMIC_REFUSED.is_installed());
+}
+
+#[test]
+fn atomic_write_refuses_a_patch_beyond_the_first_instruction() {
+    // A 1-byte first instruction under a 5-byte jump.
+    assert_atomic_write_refuses(sidestep_one_byte_first as Binary, |_| {});
+    // 14 bytes over two instructions, and more than one store writes.
+    assert_atomic_write_refuses(sidestep_atomic_long as Binary, |options| {
+        options.patch_shape(&Absolute14);
+    });
+    // A patch that crosses a cache line.
+    assert_atomic_write_refuses(sidestep_atomic_split as Binary, |_| {});
+}
+
+detour_times_ten!(ATOMIC_PARKED, atomic_parked_detour);
+
+/// Removes a padding hook under `AtomicWrite` while a thread stays on the padding jump:
+/// the removal must time out and leave the hook installed.
+#[test]
+fn atomic_write_keeps_a_hook_whose_padding_jump_a_thread_stays_on() {
+    let target = sidestep_atomic_parked as Binary;
+    let mut transaction = hooks().transaction();
+    // SAFETY: as in `stress`.
+    padding_before(target)(unsafe { transaction.install(&ATOMIC_PARKED, target, atomic_parked_detour) }.unwrap());
+    transaction.prepare().unwrap().commit(&AtomicWrite::new()).unwrap();
+
+    // A thread that spins until told to stop; while suspended, it is moved onto the padding jump and back.
+    let system = NtdllExports::resolve().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let id = Arc::new(AtomicU64::new(0));
+    let parked = {
+        let (stop, id) = (stop.clone(), id.clone());
+        std::thread::spawn(move || {
+            id.store(u64::from(NtdllExports::resolve().unwrap().current_thread_id()), Ordering::Release);
+            while !stop.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        })
+    };
+    while id.load(Ordering::Acquire) == 0 {
+        std::thread::yield_now();
+    }
+    let mut handle = system.next_thread(None).unwrap();
+    while let Some(current) = handle {
+        if u64::from(system.thread_id(current).unwrap()) == id.load(Ordering::Acquire) {
+            break;
+        }
+        handle = system.next_thread(Some(current)).unwrap();
+        system.close(current);
+    }
+    let handle = handle.expect("the parked thread is found");
+    system.suspend(handle).unwrap();
+    let spinning_at = system.registers(handle).unwrap().instruction_pointer;
+    let padding_jump = target as usize as u64 - 5;
+    system.set_instruction_pointer(handle, padding_jump).unwrap();
+
+    let mut transaction = hooks().transaction();
+    transaction.remove(&ATOMIC_PARKED).unwrap();
+    let protocol = AtomicWrite::new().timeout(std::time::Duration::from_millis(50));
+    let failure = transaction.prepare().unwrap().commit(&protocol).expect_err("a thread stays on the padding jump");
+    assert_eq!(failure.error.kind(), ErrorKind::Timeout);
+    assert!(ATOMIC_PARKED.is_installed());
+    // SAFETY: the target takes two i32 arguments and returns an i32.
+    assert_eq!(unsafe { black_box(target)(2, 3) }, 50, "the hook still runs");
+
+    // Only the instruction pointer changed, so the thread can go on where it was.
+    system.set_instruction_pointer(handle, spinning_at).unwrap();
+    system.resume(handle).unwrap();
+    system.close(handle);
+    stop.store(true, Ordering::Release);
+    parked.join().unwrap();
+
+    let mut transaction = hooks().transaction();
+    transaction.remove(&ATOMIC_PARKED).unwrap();
+    transaction.prepare().unwrap().commit(&AtomicWrite::new()).unwrap();
+    // SAFETY: as above.
+    assert_eq!(unsafe { black_box(target)(2, 3) }, 5);
 }

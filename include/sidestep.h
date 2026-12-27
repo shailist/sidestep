@@ -193,6 +193,7 @@ typedef struct sidestep_commit_options {
     sidestep_protocol protocol;
     // The gate protocols only: how long to wait for threads to leave the overwritten bytes,
     // in milliseconds; 0 means the default, 1 second.
+    // `SIDESTEP_PROTOCOL_ATOMIC_WRITE` uses it for a padding jump or slot that a removal restores.
     uint32_t timeout_milliseconds;
     // `SIDESTEP_PROTOCOL_SUSPEND_AND_RELOCATE` only: which threads to suspend.
     sidestep_thread_selection thread_selection;
@@ -303,6 +304,10 @@ typedef struct sidestep_commit_options {
 
 // Write the patches with no coordination. Safe only when no other thread can run the targets.
 #define SIDESTEP_PROTOCOL_PLAIN_WRITE 3
+
+// Write each patch in one store, with no gate and no suspended thread.
+// The patch may replace only the target's first instruction, and must be at most 8 bytes within one cache line.
+#define SIDESTEP_PROTOCOL_ATOMIC_WRITE 4
 
 // Every thread except the calling one; the default.
 #define SIDESTEP_THREADS_ALL 0

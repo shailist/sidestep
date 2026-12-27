@@ -5,11 +5,12 @@ use crate::symbols::Symbols;
 use iced_x86::{Decoder, DecoderOptions};
 use serde_json::{Value, json};
 use sidestep::{
-    Absolute14, Detour, Error, ErrorKind, ExceptionGate, ImageUnwindTables, IndirectSlot, NearPool, NtdllExports,
+    Absolute14, AtomicWrite, Detour, Error, ErrorKind, ExceptionGate, ImageUnwindTables, IndirectSlot, NearPool, NtdllExports,
     PatchShape, Rel32, ShortJumpToPadding, Sidestep, SpinGate, SuspendAndRelocate, SystemCalls, ThreadSafety, X64,
     exception_dispatch_code, resolve_target,
 };
 use sidestep_core::AddressRange;
+use sidestep_core::patch::PatchWrite;
 use sidestep_core::os::{Protection, Region, ThreadHandle, ThreadRegisters};
 use std::collections::HashMap;
 
@@ -19,7 +20,9 @@ pub const SHAPES: [(&str, &dyn PatchShape); 4] = [
     ("Absolute14", &Absolute14),
     ("IndirectSlot", &IndirectSlot),
 ];
-pub const PROTOCOLS: [&str; 3] = ["SuspendAndRelocate", "SpinGate", "ExceptionGate"];
+pub const PROTOCOLS: [&str; 4] = ["SuspendAndRelocate", "SpinGate", "ExceptionGate", "AtomicWrite"];
+/// One column per protocol and shape, at `protocol * SHAPES.len() + shape`.
+const COLUMNS: usize = PROTOCOLS.len() * SHAPES.len();
 /// The `max_jumps_followed` values the page offers.
 pub const JUMPS: [usize; 2] = [0, 16];
 
@@ -184,7 +187,7 @@ struct Probe<'a> {
     dispatch: &'a [AddressRange],
     symbols: Option<&'a Symbols>,
     strings: Table<String>,
-    vectors: Table<[usize; 12]>,
+    vectors: Table<[usize; COLUMNS]>,
     padding_symbols: Vec<PaddingSymbol>,
 }
 
@@ -199,14 +202,14 @@ impl Probe<'_> {
         shape: usize,
         jumps: usize,
         inner: bool,
-    ) -> ([usize; 3], bool) {
+    ) -> ([usize; PROTOCOLS.len()], bool) {
         let mut transaction = self.sidestep.transaction();
         // SAFETY: the plan is checked and dropped, never committed, so nothing is patched.
         let options = match unsafe { transaction.install_at(&DETOUR, target, never_called as Target) } {
             Ok(options) => options,
             Err(error) => {
                 let id = self.strings.id(describe(&error, anchor, self.image));
-                return ([id; 3], false);
+                return ([id; PROTOCOLS.len()], false);
             }
         };
         options.patch_shape(SHAPES[shape].1).max_jumps_followed(jumps);
@@ -217,7 +220,7 @@ impl Probe<'_> {
             Ok(plan) => plan,
             Err(error) => {
                 let id = self.strings.id(describe(&error, anchor, self.image));
-                return ([id; 3], error.kind() == ErrorKind::InnerCall);
+                return ([id; PROTOCOLS.len()], error.kind() == ErrorKind::InnerCall);
             }
         };
         let writes = plan.writes();
@@ -239,21 +242,18 @@ impl Probe<'_> {
             SuspendAndRelocate::all_threads().check(&context, writes),
             SpinGate::new().check(&context, writes),
             ExceptionGate::new().check_with(writes, self.dispatch),
+            AtomicWrite::new().check(&context, writes),
         ];
         let outcomes = checks.map(|check| match check {
             Ok(()) => self.strings.id("ok".to_owned()),
             Err(error) => {
                 let mut outcome = describe(&error, anchor, self.image);
-                // The gates refuse with `Unsupported` for two reasons; these facts tell the reader which.
+                // SpinGate and AtomicWrite refuse with `Unsupported` for several reasons; these facts tell the reader which.
                 if error.kind() == ErrorKind::Unsupported
                     && let Some(write) = writes.iter().find(|write| Some(write.address) == error.address())
                 {
-                    let len = write.first_instruction_len;
-                    let unit = if len == 1 { "byte" } else { "bytes" };
-                    outcome.push_str(&format!(
-                        ";first instruction {len} {unit}, at byte {} of its 64-byte cache line",
-                        write.address % 64
-                    ));
+                    outcome.push(';');
+                    outcome.push_str(&unsupported_note(error.strategy(), write));
                 }
                 self.strings.id(outcome)
             }
@@ -262,8 +262,8 @@ impl Probe<'_> {
     }
 
     /// The outcomes of every shape and protocol for each `allow_inner_calls` setting, for one `max_jumps_followed`.
-    fn columns(&mut self, function: &str, target: u64, anchor: u64, jumps: usize) -> [[usize; 12]; 2] {
-        let mut columns = [[0usize; 12]; 2];
+    fn columns(&mut self, function: &str, target: u64, anchor: u64, jumps: usize) -> [[usize; COLUMNS]; 2] {
+        let mut columns = [[0usize; COLUMNS]; 2];
         for shape in 0..SHAPES.len() {
             let (refused, inner_call) = self.plan(function, target, anchor, shape, jumps, false);
             let allowed = if inner_call {
@@ -272,8 +272,8 @@ impl Probe<'_> {
                 refused
             };
             for protocol in 0..PROTOCOLS.len() {
-                columns[0][protocol * 4 + shape] = refused[protocol];
-                columns[1][protocol * 4 + shape] = allowed[protocol];
+                columns[0][protocol * SHAPES.len() + shape] = refused[protocol];
+                columns[1][protocol * SHAPES.len() + shape] = allowed[protocol];
             }
         }
         columns
@@ -284,13 +284,13 @@ impl Probe<'_> {
     fn function(&mut self, name: &str, rva: u32) -> [usize; 4] {
         let target = self.image.base + u64::from(rva);
         let mut combos = [0usize; 4];
-        let mut previous: Option<(u64, [[usize; 12]; 2])> = None;
+        let mut previous: Option<(u64, [[usize; COLUMNS]; 2])> = None;
         for (index, &jumps) in JUMPS.iter().enumerate() {
             let resolved = resolve_target(&X64, self.sidestep.system(), target, jumps);
             let columns = match &resolved {
-                Err(error) => [[self.strings.id(describe(error, target, self.image)); 12]; 2],
+                Err(error) => [[self.strings.id(describe(error, target, self.image)); COLUMNS]; 2],
                 Ok(landed) => match self.image.import_at(*landed) {
-                    Some(import) => [[self.strings.id(format!("lands;{import}")); 12]; 2],
+                    Some(import) => [[self.strings.id(format!("lands;{import}")); COLUMNS]; 2],
                     None => match previous {
                         Some((address, columns)) if address == *landed => columns,
                         _ => self.columns(name, target, *landed, jumps),
@@ -365,4 +365,24 @@ pub fn analyze(dll: &str, module: &str, pdb: Option<&str>, pdb_functions: &[Stri
         "padding_symbols": padding_symbols,
         "seconds": started.elapsed().as_secs_f64(),
     }))
+}
+
+/// Why SpinGate or AtomicWrite found `write` unsupported.
+/// AtomicWrite's note leaves out where the patch lies in its cache line unless that is the reason,
+/// so that its many refusals share a few reasons.
+fn unsupported_note(strategy: Option<&str>, write: &PatchWrite) -> String {
+    let bytes = |len: usize| if len == 1 { "1 byte".to_owned() } else { format!("{len} bytes") };
+    let first = write.first_instruction_len;
+    let line_offset = write.address % 64;
+    if strategy != Some("AtomicWrite") {
+        return format!("first instruction {}, at byte {line_offset} of its 64-byte cache line", bytes(first));
+    }
+    let after_first = write.expected.as_slice().get(first..).unwrap_or_default();
+    if after_first.iter().any(|&byte| byte != 0xCC) {
+        format!("the patch overwrites more than the first instruction, which is {}", bytes(first))
+    } else if write.new.len() > 8 {
+        format!("the patch is {}, more than one store writes", bytes(write.new.len()))
+    } else {
+        "the patch crosses a 64-byte cache line".to_owned()
+    }
 }

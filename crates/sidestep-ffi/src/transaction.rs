@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::time::Duration;
 use sidestep::{
-    Absolute14, ContextFunction, Error, ErrorKind, ExceptionGate, IndirectSlot, NearPool, NtdllExports, PatchShape,
+    Absolute14, AtomicWrite, ContextFunction, Error, ErrorKind, ExceptionGate, IndirectSlot, NearPool, NtdllExports, PatchShape,
     Plan, PlainWrite, Rel32, ShortJumpToPadding,
     Result, Sidestep, SpinGate, SuspendAndRelocate, ThreadSafety, Transaction, fallible,
 };
@@ -456,6 +456,7 @@ enum Protocol {
     SpinGate(SpinGate),
     ExceptionGate(ExceptionGate),
     PlainWrite(PlainWrite),
+    AtomicWrite(AtomicWrite),
 }
 
 impl Protocol {
@@ -465,6 +466,7 @@ impl Protocol {
             Protocol::SpinGate(protocol) => protocol,
             Protocol::ExceptionGate(protocol) => protocol,
             Protocol::PlainWrite(protocol) => protocol,
+            Protocol::AtomicWrite(protocol) => protocol,
         }
     }
 
@@ -501,6 +503,10 @@ impl Protocol {
                 false => ExceptionGate::new(),
             })),
             SIDESTEP_PROTOCOL_PLAIN_WRITE if !selection_given && !timeout_given => Ok(Protocol::PlainWrite(PlainWrite)),
+            SIDESTEP_PROTOCOL_ATOMIC_WRITE if !selection_given => Ok(Protocol::AtomicWrite(match timeout_given {
+                true => AtomicWrite::new().timeout(timeout),
+                false => AtomicWrite::new(),
+            })),
             _ => Err(invalid_argument()),
         }
     }

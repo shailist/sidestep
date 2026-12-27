@@ -60,7 +60,7 @@ pub use sidestep_x64::{Absolute14, Context, IndirectSlot, Rel32, ShortJumpToPadd
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use sidestep_windows::{
-    ExceptionGate, ImageUnwindTables, NtdllExports, PrivateHeap, SpinGate, SuspendAndRelocate, ThreadSelection,
+    AtomicWrite, ExceptionGate, ImageUnwindTables, NtdllExports, PrivateHeap, SpinGate, SuspendAndRelocate, ThreadSelection,
     exception_dispatch_code,
 };
 

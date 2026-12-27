@@ -10,9 +10,9 @@ Changes are planned without side effects, then applied all at once or not at all
 **Status:** early development.
 Detours and context hooks install, pause, resume and remove end to end.
 They have four patch shapes to choose from: `Rel32`, `ShortJumpToPadding`, `Absolute14` and `IndirectSlot`.
-Commits run under one of four thread-safety protocols: `PlainWrite`, `SuspendAndRelocate`, `SpinGate` and `ExceptionGate`.
+Commits run under one of five thread-safety protocols: `PlainWrite`, `SuspendAndRelocate`, `SpinGate`, `ExceptionGate` and `AtomicWrite`.
 Planning refuses a target if a branch in its function lands inside the bytes the patch overwrites,
-and each gate refuses targets it cannot gate safely.
+and each protocol with limits refuses the targets it cannot write safely.
 C and C++ programs can do all of this through the C interface and the C++ wrapper.
 Not written yet: custom strategies from C and C++.
 sidestep never panics: a test checks that its static library has no code that can reach the panic handler.
@@ -28,7 +28,7 @@ A commit that changes what planning or a protocol check accepts regenerates the 
 | `sidestep-core` | Transactions, plans, the hook handles, strategy traits, `NearPool`, `PlainWrite`, errors | Detours and context hooks done |
 | `sidestep-x64` | Decoding, relocation, stubs, context-hook entry code, patch shapes and the code walker for x64 | Decoder, the four patch shapes, context hooks and the code walker done |
 | `sidestep-x64-generator` | Generates the decoder's tables from iced-x86's instruction definitions | Done |
-| `sidestep-windows` | System calls, the thread-safety protocols that need the OS, and the unwind-table function table | `NtdllExports`, the three coordinated protocols and `ImageUnwindTables` done |
+| `sidestep-windows` | System calls, the thread-safety protocols that need the OS, and the unwind-table function table | `NtdllExports`, the four protocols that need the OS and `ImageUnwindTables` done |
 | `sidestep` | The public Rust crate | Wiring and end-to-end tests done |
 | `sidestep-ffi` | The C interface, from which cbindgen generates `include/sidestep.h` | Done, with the built-in strategies |
 | `sidestep-c` | The static library for C and C++, with a private-heap allocator and a panic handler | Done |

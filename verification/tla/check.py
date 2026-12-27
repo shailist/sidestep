@@ -17,6 +17,7 @@ MODELS = {
         "SuspendAndRelocateRemove",
         "SuspendAndRelocateRemoveBroken",
     ],
+    "AtomicWrite": ["AtomicWrite", "AtomicWriteBroken", "AtomicWriteRemove", "AtomicWriteRemoveBroken"],
     "HookSlot": ["HookSlot"],
     "GateHandler": ["GateHandler", "GateHandlerBroken"],
 }

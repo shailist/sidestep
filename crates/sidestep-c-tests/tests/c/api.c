@@ -73,6 +73,22 @@ int sidestep_c_test_detour(binary_function target) {
     CHECK(!sidestep_detour_is_installed(&add_detour));
     CHECK(target(2, 3) == 5);
     CHECK(add_original(2, 3) == 5);
+
+    // The target's 5-byte first instruction takes the whole jump, so AtomicWrite writes it in one store.
+    sidestep_commit_options atomic = {
+        .size = sizeof atomic,
+        .protocol = SIDESTEP_PROTOCOL_ATOMIC_WRITE,
+        .timeout_milliseconds = 200,
+    };
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_detour(transaction, &add_detour, (void *)target, (void *)add_times_ten,
+                                  (void **)&add_original, NULL, NULL) == SIDESTEP_OK);
+    CHECK(commit_with(transaction, &atomic) == SIDESTEP_OK);
+    CHECK(target(2, 3) == 50);
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_remove_detour(transaction, &add_detour, NULL) == SIDESTEP_OK);
+    CHECK(commit_with(transaction, &atomic) == SIDESTEP_OK);
+    CHECK(target(2, 3) == 5);
     return 0;
 }
 

@@ -72,6 +72,15 @@ extern "C" int sidestep_cpp_test_detour(binary target) {
     CHECK(!add_detour.is_installed());
     CHECK(target(2, 3) == 5);
     CHECK(add_detour.original()(2, 3) == 5);
+
+    // The target's 5-byte first instruction takes the whole jump, so atomic_write writes it in one store.
+    for (bool install : {true, false}) {
+        auto transaction = hooks()->transaction();
+        CHECK(install ? transaction->install(add_detour, target, &add_times_ten) : transaction->remove(add_detour));
+        auto plan = transaction->prepare();
+        CHECK(plan && plan->commit(sidestep::atomic_write{}));
+        CHECK(target(2, 3) == (install ? 50 : 5));
+    }
     return 0;
 }
 

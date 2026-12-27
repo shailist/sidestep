@@ -104,6 +104,9 @@ pub const SIDESTEP_PROTOCOL_SPIN_GATE: sidestep_protocol = 1;
 pub const SIDESTEP_PROTOCOL_EXCEPTION_GATE: sidestep_protocol = 2;
 /// Write the patches with no coordination. Safe only when no other thread can run the targets.
 pub const SIDESTEP_PROTOCOL_PLAIN_WRITE: sidestep_protocol = 3;
+/// Write each patch in one store, with no gate and no suspended thread.
+/// The patch may replace only the target's first instruction, and must be at most 8 bytes within one cache line.
+pub const SIDESTEP_PROTOCOL_ATOMIC_WRITE: sidestep_protocol = 4;
 
 /// Which threads `SIDESTEP_PROTOCOL_SUSPEND_AND_RELOCATE` suspends: one of the `SIDESTEP_THREADS_` values.
 pub type sidestep_thread_selection = u32;
@@ -125,6 +128,7 @@ pub struct sidestep_commit_options {
     pub protocol: sidestep_protocol,
     /// The gate protocols only: how long to wait for threads to leave the overwritten bytes,
     /// in milliseconds; 0 means the default, 1 second.
+    /// `SIDESTEP_PROTOCOL_ATOMIC_WRITE` uses it for a padding jump or slot that a removal restores.
     pub timeout_milliseconds: u32,
     /// `SIDESTEP_PROTOCOL_SUSPEND_AND_RELOCATE` only: which threads to suspend.
     pub thread_selection: sidestep_thread_selection,

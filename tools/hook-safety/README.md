@@ -36,7 +36,7 @@ For one DLL build, it maps the file into its own process the way the loader does
 at an address the system picks, and never runs it.
 It then plans a detour on every exported function with the library's own `Transaction::prepare`,
 for each patch shape, both values of `max_jumps_followed` the page offers (0 and 16), and with and without `allow_inner_calls`.
-Each plan is checked by `SuspendAndRelocate`, `SpinGate` and `ExceptionGate`, as a commit checks it.
+Each plan is checked by `SuspendAndRelocate`, `SpinGate`, `ExceptionGate` and `AtomicWrite`, as a commit checks it.
 The probe copies none of the library's rules.
 Three things stand in for the process the library normally runs in:
 

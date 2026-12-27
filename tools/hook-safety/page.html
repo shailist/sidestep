@@ -63,7 +63,7 @@
   .name { flex: 0 0 210px; min-width: 0; overflow: hidden; }
   .pb { flex: 1 1 0; min-width: 0; margin-left: 6px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; overflow: hidden;
         transition: flex-grow .3s ease, margin-left .3s ease, opacity .25s ease; }
-  .grid.hide-p0 .p0, .grid.hide-p1 .p1, .grid.hide-p2 .p2 { flex-grow: 0; margin-left: 0; opacity: 0; pointer-events: none; }
+  .grid.hide-p0 .p0, .grid.hide-p1 .p1, .grid.hide-p2 .p2, .grid.hide-p3 .p3 { flex-grow: 0; margin-left: 0; opacity: 0; pointer-events: none; }
   .group { grid-column: 1 / -1; text-align: center; font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 3px; white-space: nowrap; }
   .shape { text-align: center; font-size: 10.5px; color: var(--muted); white-space: nowrap; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
   .fnh { font-size: 11px; color: var(--muted); font-weight: 600; }
@@ -181,8 +181,10 @@ const PROTOCOL_RULES = {
   SuspendAndRelocate: "Suspends every other thread, moves each thread stopped on the overwritten bytes to the matching instruction of the trampoline, writes the patch and resumes the threads. It has no checks before the commit, so its columns show planning alone.",
   SpinGate: "Writes a 2-byte jump to itself over the first instruction, so arriving threads loop there, waits until no thread is on the rest of the overwritten bytes, writes them, then replaces the gate with the start of the patch. It refuses a target whose first instruction is shorter than 2 bytes or whose gate would cross a 64-byte cache line (<code>Unsupported</code>), and a target the commit itself runs while the gate is in place: the ntdll system-call stubs it calls (<code>UsedByCommit</code>).",
   ExceptionGate: "Writes <code>hlt</code> over the first byte; a thread that reaches it faults, and sidestep's vectored exception handler sends it to the trampoline. It then writes the rest of the patch and replaces the <code>hlt</code>. It refuses a target that ntdll may run while it dispatches an exception (<code>ExceptionDispatch</code>): every function reachable from <code>KiUserExceptionDispatcher</code> through direct calls and jumps and through <code>[rip+x]</code> pointers. That set includes the structured exception handling that runs only after the vectored handlers decline, so it refuses more than strictly needed.",
+  AtomicWrite: "Writes the patch in one store, so a thread runs either all of the old first instruction or all of the patch; it suspends nothing and gates nothing. It refuses a patch that changes more than the target's first instruction, is longer than 8 bytes, or crosses a 64-byte cache line (<code>Unsupported</code>): <code>Absolute14</code> always, and <code>Rel32</code> and <code>IndirectSlot</code> unless the first instruction is at least 5 or 6 bytes long. A removal restores a padding jump only once it has seen every other thread off it.",
 };
 const SHAPE_LABELS = { Rel32: "Rel32", ShortJumpToPadding: "Padding", Absolute14: "Abs14", IndirectSlot: "Slot" };
+const DURING_ATOMIC = "One store replaces the first instruction with the patch, so a thread runs either all of the old instruction or all of the patch; a padding jump is written before it.";
 const DURING_SUSPENDED = "Every other thread is suspended while the bytes change, and threads stopped on them are moved to the trampoline, so no thread sees a half-written patch.";
 
 const store = {
@@ -190,7 +192,8 @@ const store = {
   set(key, value) { try { localStorage.setItem("hook-safety." + key, JSON.stringify(value)); } catch {} },
 };
 const state = {
-  shown: store.get("protocols", [true, true, true]),
+  // A list stored before a protocol was added is shorter; the new protocol starts shown.
+  shown: DATA.protocols.map((_, k) => store.get("protocols", [])[k] !== false),
   jumps: store.get("jumps", true),
   inner: store.get("inner", false),
   mineOnly: false,
@@ -226,7 +229,10 @@ function rowVerdict(row, column) {
 }
 
 function describe(reason) {
-  const text = DATA.reasons[reason];
+  return describeText(DATA.reasons[reason]);
+}
+
+function describeText(text) {
   if (text === "ok") return "safe";
   const parts = text.split(";");
   if (parts[0] === "unresolved") return `ends up in <code>${esc(parts[1])}</code>, which this page does not cover`;
@@ -242,13 +248,13 @@ function describe(reason) {
 /** Shows or hides the protocol blocks; four 36-pixel cells per shown protocol set the width the grid scrolls at. */
 function layout() {
   const grid = $("grid");
-  for (let p = 0; p < 3; p++) grid.classList.toggle("hide-p" + p, !state.shown[p]);
+  for (let p = 0; p < DATA.protocols.length; p++) grid.classList.toggle("hide-p" + p, !state.shown[p]);
   grid.style.minWidth = `${210 + state.shown.filter(Boolean).length * 159}px`;
 }
 
 function blocks(content) {
   let h = "";
-  for (let p = 0; p < 3; p++) h += `<div class="pb p${p}">${content(p)}</div>`;
+  for (let p = 0; p < DATA.protocols.length; p++) h += `<div class="pb p${p}">${content(p)}</div>`;
   return h;
 }
 
@@ -363,9 +369,14 @@ function showMethod(p, s) {
   let h = `<h3>${shape} under ${protocol}</h3><p>${SHAPE_RULES[shape]} ${PROTOCOL_RULES[protocol]}</p>`;
   if (!listing) { m.innerHTML = h + `<p>No listing is available.</p>`; return; }
   if (listing.error) { m.innerHTML = h + `<p>The listing's function was refused: ${esc(listing.error)}</p>`; return; }
-  const during = { SuspendAndRelocate: null, SpinGate: "spin_gate", ExceptionGate: "exception_gate" }[protocol];
+  const during = { SuspendAndRelocate: null, SpinGate: "spin_gate", ExceptionGate: "exception_gate", AtomicWrite: null }[protocol];
+  const note = protocol === "AtomicWrite" ? DURING_ATOMIC : DURING_SUSPENDED;
   const box = (title, state) => `<div><b>${title}</b>` + listing.regions.map(r =>
-    `<div class="region">${esc(r.label)}:</div>` + (state ? listingHtml(r[state]) : `<span class="note">${DURING_SUSPENDED}</span>`)).join("") + `</div>`;
+    `<div class="region">${esc(r.label)}:</div>` + (state ? listingHtml(r[state]) : `<span class="note">${note}</span>`)).join("") + `</div>`;
+  const atomic = protocol === "AtomicWrite" && DATA.listings.atomic_write ? DATA.listings.atomic_write[s] : "ok";
+  // The note after the error's fields says why AtomicWrite refused; without one, the whole outcome is described.
+  const why = atomic.split(";")[5];
+  if (atomic !== "ok") h += `<p>AtomicWrite refuses this patch: ${why ? esc(why) : describeText(atomic)}.</p>`;
   h += `<p>The patch on <code>${esc(DATA.listings.function)}</code> in ${esc(DATA.listings.module)} ${esc(DATA.listings.build)}, as the library plans it; changed bytes are highlighted.</p>`;
   h += `<div class="asm">${box("Before", "before")}${box("During", during)}${box("After", "after")}</div>`;
   m.innerHTML = h;
@@ -446,7 +457,7 @@ document.addEventListener("click", e => {
     if (open && open.length > 1) { closeDetail(); return; }
     document.querySelectorAll(".c.sel").forEach(x => x.classList.remove("sel"));
     const cells = [];
-    for (let p = 0; p < 3; p++) if (state.shown[p]) for (let s = 0; s < 4; s++) cells.push([p, s]);
+    for (let p = 0; p < DATA.protocols.length; p++) if (state.shown[p]) for (let s = 0; s < 4; s++) cells.push([p, s]);
     showDetail(+t.dataset.row, cells);
   } else if (t.classList.contains("shape")) {
     showMethod(+t.dataset.p, +t.dataset.s);
