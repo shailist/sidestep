@@ -612,4 +612,8 @@ Testing covers what proofs cannot:
 | Q66 | `ThreadSafety::check` runs before a commit writes anything, with the architecture, the system calls and the function table, and a refusal gives the plan back. `Architecture::walk` holds the code walker. |
 | Q68 | On the hook-safety page, forwarded exports and stubs that jump through an import take the verdict of the function they reach, matched by Windows version. `resolve_target` is public, so the probe can see where a hook lands. |
 | Q69 | The page also covers the functions `tools/hook-safety/pdb-functions.txt` lists, found by name in each build's PDB; it starts with the DXGI swap-chain methods. |
+| Q71 | GitHub Pages serves the `docs/` folder of `main`, so the page goes live with the commit that regenerates it. |
+| Q72 | In the page's dark theme, a verdict cell is a dark fill of its status hue with the glyph in the hue. |
+| Q73 | The page's links take the text color with a faint underline. |
+| Q74 | The page's function view shows a card per column: its version strip, then one line per reason with the versions it covers. |
 | Open question | Reading a running thread's registers with `NtGetContextThread` gives consistent instruction starts: 20,000 reads of a thread in a three-instruction loop all landed on one of its three instructions (Windows 11 build 26300). `SpinGate` and `ExceptionGate` depend on this. |
