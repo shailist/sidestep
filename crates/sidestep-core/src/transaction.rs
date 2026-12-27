@@ -583,15 +583,24 @@ fn read_u64(system: &dyn SystemCalls, address: u64) -> Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-/// Follows unconditional jumps from `target`, at most `max_jumps` of them.
-fn resolve_target(sidestep: &Sidestep, target: u64, max_jumps: usize) -> Result<u64> {
+/// Follows unconditional jumps from `target`, at most `max_jumps` of them, and returns where they lead.
+///
+/// Planning an install starts here, with the hook's `max_jumps_followed`,
+/// so the result is the address the hook's patch overwrites.
+/// A jump through a pointer follows the pointer's value as it stands now.
+pub fn resolve_target(
+    architecture: &dyn Architecture,
+    system: &dyn SystemCalls,
+    target: u64,
+    max_jumps: usize,
+) -> Result<u64> {
     let mut address = target;
     for _ in 0..max_jumps {
-        let code = read_memory(sidestep.system(), address, sidestep.architecture.max_instruction_len())?;
-        address = match sidestep.architecture.follow_jump(&code, address) {
+        let code = read_memory(system, address, architecture.max_instruction_len())?;
+        address = match architecture.follow_jump(&code, address) {
             None => return Ok(address),
             Some(JumpTarget::Direct(next)) => next,
-            Some(JumpTarget::Indirect { slot }) => read_u64(sidestep.system(), slot)?,
+            Some(JumpTarget::Indirect { slot }) => read_u64(system, slot)?,
         };
     }
     Ok(address)
@@ -642,7 +651,7 @@ fn plan_install(
     let system = sidestep.system();
     let shape: &dyn PatchShape = options.patch_shape.unwrap_or(architecture.default_patch_shape());
 
-    let target = resolve_target(sidestep, target, options.max_jumps_followed)?;
+    let target = resolve_target(architecture, system, target, options.max_jumps_followed)?;
     let shape_plan = shape.plan(&ShapeRequest {
         target,
         address: options.patch_shape_address,

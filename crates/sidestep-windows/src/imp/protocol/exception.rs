@@ -58,6 +58,24 @@ impl ExceptionGate {
         self.timeout = timeout;
         self
     }
+
+    /// Checks `writes` as [`ThreadSafety::check`] does, against the given dispatch code
+    /// instead of the code of the loaded ntdll.
+    ///
+    /// A tool that maps another build of ntdll, to plan hooks on it,
+    /// passes the [`exception_dispatch_code`] of that build.
+    pub fn check_with(&self, writes: &[PatchWrite], dispatch_code: &[AddressRange]) -> Result<()> {
+        check_gates(writes, 1).map_err(|error| error.in_strategy(self.name()))?;
+        for write in writes.iter().filter(|write| write.is_entered_directly()) {
+            let written = range(write);
+            if dispatch_code.iter().any(|dispatch| dispatch.overlaps(&written)) {
+                return Err(Error::new(ErrorKind::ExceptionDispatch)
+                    .in_strategy(self.name())
+                    .at(write.address));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for ExceptionGate {
@@ -75,20 +93,13 @@ impl ThreadSafety for ExceptionGate {
     /// a thread sent there by a gate would hit a gate again before it reached the handler,
     /// and again, until its stack ran out.
     fn check(&self, context: &CheckContext<'_>, writes: &[PatchWrite]) -> Result<()> {
-        let fail = |kind: ErrorKind| Error::new(kind).in_strategy(self.name());
-        check_gates(writes, 1).map_err(|error| error.in_strategy(self.name()))?;
         let code = DISPATCH_CODE.get_or_try_init(|| {
             // SAFETY: ntdll is never unloaded; commits run after initialisation, when the module list is stable.
-            let ntdll = unsafe { find_module("ntdll.dll") }.ok_or(fail(ErrorKind::Unsupported))?;
+            let ntdll = unsafe { find_module("ntdll.dll") }
+                .ok_or(Error::new(ErrorKind::Unsupported).in_strategy(self.name()))?;
             exception_dispatch_code(context, ntdll)
         })?;
-        for write in writes.iter().filter(|write| write.is_entered_directly()) {
-            let written = range(write);
-            if code.iter().any(|dispatch| dispatch.overlaps(&written)) {
-                return Err(fail(ErrorKind::ExceptionDispatch).at(write.address));
-            }
-        }
-        Ok(())
+        self.check_with(writes, code)
     }
 
     unsafe fn apply(&self, system: &dyn SystemCalls, writes: &[PatchWrite], _moves: &[ThreadMove]) -> Result<()> {

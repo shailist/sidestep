@@ -54,7 +54,7 @@ pub use sidestep_core::patch::{CheckContext, ThreadSafety};
 pub use sidestep_core::fallible;
 pub use sidestep_core::{
     CommitError, ContextFunction, ContextHook, ContextHookOptions, Detour, Error, ErrorKind, Function, Hook,
-    InstallOptions, NearPool, PlainWrite, Plan, Result, Sidestep, Transaction,
+    InstallOptions, NearPool, PlainWrite, Plan, Result, Sidestep, Transaction, resolve_target,
 };
 pub use sidestep_x64::{Absolute14, Context, IndirectSlot, Rel32, ShortJumpToPadding, X64};
 

@@ -122,11 +122,19 @@ impl Memory for NearPool {
             return Ok(allocation);
         }
 
-        let base = find_free_block(system, request.window, request.near, granularity)
-            .map_err(|error| error.in_strategy(Self::NAME))?;
-        system
-            .allocate(base, granularity, Protection::ReadWrite)
-            .map_err(|error| error.in_strategy(Self::NAME))?;
+        // Another thread can allocate the free block between the search and the allocation,
+        // so a failed allocation searches again; a block that cannot be allocated for another reason fails every time.
+        const ATTEMPTS: usize = 4;
+        let mut attempt: usize = 0;
+        let base = loop {
+            let base = find_free_block(system, request.window, request.near, granularity)
+                .map_err(|error| error.in_strategy(Self::NAME))?;
+            match system.allocate(base, granularity, Protection::ReadWrite) {
+                Ok(()) => break base,
+                Err(_) if attempt.saturating_add(1) < ATTEMPTS => attempt = attempt.saturating_add(1),
+                Err(error) => return Err(error.in_strategy(Self::NAME)),
+            }
+        };
         let result = (|| {
             let range = AddressRange::with_len(base, granularity).ok_or_else(invalid)?;
             let code_end = base.checked_add(code_capacity).ok_or_else(invalid)?;

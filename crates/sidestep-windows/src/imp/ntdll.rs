@@ -1,9 +1,10 @@
 //! The default system-call strategy: ntdll's exports, found without `GetProcAddress`.
 
 use super::{pe::find_export, peb};
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use sidestep_core::os::{Protection, Region, RegionState, SystemCalls, ThreadHandle, ThreadRegisters};
-use sidestep_core::{AddressRange, Error, ErrorKind, Result};
+use sidestep_core::{AddressRange, Error, ErrorKind, Result, fallible};
 
 type NtStatus = i32;
 type Handle = *mut c_void;
@@ -118,6 +119,9 @@ macro_rules! ntdll_functions {
         }
 
         impl Functions {
+            /// The names of the functions, as ntdll exports them.
+            const NAMES: &[&str] = &[$($name),*];
+
             /// # Safety
             ///
             /// `ntdll` must be the base of the loaded ntdll image.
@@ -211,6 +215,27 @@ impl NtdllExports {
 }
 
 impl NtdllExports {
+    /// The code that calls into the ntdll image at `ntdll` would run:
+    /// the system-call stub of each function this strategy calls, resolved in that image.
+    ///
+    /// [`SystemCalls::runs_code_in`] answers from the same stubs in the loaded ntdll.
+    /// A tool that maps another build of ntdll, to plan hooks on it, uses this to answer for that build.
+    ///
+    /// # Safety
+    ///
+    /// `ntdll` must be the base of a whole ntdll image in memory, mapped as the loader maps it.
+    pub unsafe fn code_in_image(ntdll: u64) -> Result<Vec<AddressRange>> {
+        let mut ranges = fallible::vec_with_capacity(Functions::NAMES.len())?;
+        for name in Functions::NAMES {
+            // SAFETY: forwarded from the caller.
+            let address = unsafe { find_export(ntdll, name) }
+                .ok_or(Error::new(ErrorKind::Unsupported).in_strategy(Self::NAME))?;
+            let stub = stub_range(address).ok_or(Error::new(ErrorKind::InvalidArgument).at(address))?;
+            fallible::push(&mut ranges, stub)?;
+        }
+        Ok(ranges)
+    }
+
     fn basic_information(&self, thread: ThreadHandle) -> Result<ThreadBasicInformation> {
         let mut info = ThreadBasicInformation::default();
         // SAFETY: the buffer is a THREAD_BASIC_INFORMATION of the size passed.

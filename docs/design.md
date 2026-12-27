@@ -295,6 +295,7 @@ These findings shaped the code:
 
 The memory strategy provides executable memory for stubs and trampolines, and data memory for switches.
 Its built-in implementation, `NearPool`, allocates whole pages within ±2 GB of each target and divides them among hooks, so most hooks cost tens of bytes, never 64 KB each.
+Another thread can take a free block between the pool's search and its allocation, so a failed allocation searches again, up to 4 times.
 
 ### Memory Reclamation
 
@@ -517,7 +518,10 @@ Testing covers what proofs cannot:
   and each gate's refusal of a target it cannot gate.
   A measurement, `cargo test --release -p sidestep --test checks -- --ignored --nocapture`,
   runs the branch check on every exported function of ntdll, kernelbase and user32.
-
+- The hook-safety page (Q54 to Q59): a probe maps every x64 build of seven system DLLs since Windows 10 1507
+  and runs the library's planning and protocol checks on each of their exported functions.
+  It also checks every padding `ShortJumpToPadding` picks against the build's PDB symbols, and the regeneration fails on a hit (Q64).
+  [tools/hook-safety](../tools/hook-safety/README.md) describes it.
 - Differential testing of the relocator in the Unicorn CPU emulator: run each original instruction block and its relocated copy from many random register and memory states, and compare the results.
 - A corpus of real prologues (ntdll, kernel32, vcruntime, and large third-party programs) run through the planner.
 - In-process stress tests that install, pause, resume and remove hooks while other threads call the targets in tight loops,
@@ -606,4 +610,6 @@ Testing covers what proofs cannot:
 | Q64 | The page's probe checks the padding `ShortJumpToPadding` picks against each build's symbols, and fails if a symbol lies inside it. |
 | Q65 | The function table belongs to the instance: `Sidestep::new` takes it and patch shapes receive it, so `ShortJumpToPadding` is stateless. |
 | Q66 | `ThreadSafety::check` runs before a commit writes anything, with the architecture, the system calls and the function table, and a refusal gives the plan back. `Architecture::walk` holds the code walker. |
+| Q68 | On the hook-safety page, forwarded exports and stubs that jump through an import take the verdict of the function they reach, matched by Windows version. `resolve_target` is public, so the probe can see where a hook lands. |
+| Q69 | The page also covers the functions `tools/hook-safety/pdb-functions.txt` lists, found by name in each build's PDB; it starts with the DXGI swap-chain methods. |
 | Open question | Reading a running thread's registers with `NtGetContextThread` gives consistent instruction starts: 20,000 reads of a thread in a three-instruction loop all landed on one of its three instructions (Windows 11 build 26300). `SpinGate` and `ExceptionGate` depend on this. |

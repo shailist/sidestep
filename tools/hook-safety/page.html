@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sidestep: Which Hooks Are Safe for Each Windows Function</title>
+<style>
+  :root {
+    --bg: #ffffff; --card: #f6f6f6; --code: #f0f0f0; --fg: #0b0b0b; --muted: #5c5c5c; --border: rgba(11,11,11,0.12);
+    --accent: #2a5bd7; --accent-fg: #ffffff;
+    --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --none: #d9d9d9;
+    --mark: #9a6700;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #191919; --card: #222222; --code: #2a2a2a; --fg: #ececec; --muted: #a3a3a3; --border: rgba(255,255,255,0.12);
+      --accent: #6d97ff; --accent-fg: #0b0b0b; --none: #3a3a3a; --mark: #fbb315;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1440px; margin: 0 auto; padding: 24px 20px 60px; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  h2 { font-size: 17px; margin: 36px 0 8px; }
+  h3 { font-size: 14px; margin: 18px 0 4px; }
+  p { margin: 0 0 10px; max-width: 900px; }
+  code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; }
+  .lead { color: var(--muted); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 10px; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .seg button { background: none; border: 0; color: var(--fg); padding: 6px 12px; font: inherit; cursor: pointer; }
+  .seg button.on { background: var(--accent); color: var(--accent-fg); }
+  input, select, textarea { background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font: inherit; }
+  input[type=search] { flex: 1; min-width: 200px; }
+  textarea { width: 100%; max-width: 640px; min-height: 90px; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  .label { color: var(--muted); font-size: 12px; }
+  .pill { border: 1px solid var(--border); background: none; color: var(--fg); border-radius: 999px; padding: 4px 11px; font: 12px ui-monospace, Consolas, monospace; cursor: pointer; transition: background .2s, color .2s; }
+  .pill.on { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .linkish { background: none; border: 0; color: var(--accent); cursor: pointer; font: inherit; padding: 0; }
+  .legend { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: var(--muted); margin: 4px 0 12px; }
+  .legend .c { display: inline-flex; width: 18px; height: 16px; margin-right: 6px; vertical-align: -3px; cursor: default; }
+  .count { font-size: 12px; color: var(--muted); margin: 0 0 8px; }
+  .count b { color: var(--fg); }
+  #mine { display: none; margin: 0 0 12px; }
+  #mine.open { display: block; }
+
+  .scroll { overflow-x: auto; padding-bottom: 6px; }
+  .grid { display: grid; gap: 3px; align-items: center; transition: grid-template-columns .35s ease; min-width: 0; }
+  .grid > * { min-width: 0; overflow: hidden; }
+  .group { text-align: center; font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 3px; white-space: nowrap; transition: opacity .25s; }
+  .shape { text-align: center; font-size: 10.5px; color: var(--muted); white-space: nowrap; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; transition: opacity .25s; }
+  .fnh { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .fn { white-space: nowrap; text-overflow: ellipsis; cursor: pointer; padding: 1px 0; }
+  .fn b { font: 600 12.5px ui-monospace, Consolas, monospace; }
+  .fn span { display: block; color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; }
+  .c { height: 28px; border-radius: 4px; cursor: pointer; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; color: #ffffff;
+       transition: opacity .25s, transform .15s, outline-color .15s; outline: 2px solid transparent; outline-offset: 1px; }
+  .c:hover { transform: scale(1.06); }
+  .c.sel { outline-color: var(--fg); }
+  .hidden { opacity: 0; pointer-events: none; }
+  .g { background: var(--good); }
+  .y { background: var(--warning); color: #0b0b0b; }
+  .r { background: var(--critical); }
+  .n { background: var(--none); color: var(--muted); }
+  .more { margin: 12px 0; }
+  .more button { background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 14px; font: inherit; cursor: pointer; }
+
+  .detail { grid-column: 1 / -1; overflow: hidden; max-height: 0; transition: max-height .35s ease; }
+  .detail.open { max-height: 2000px; }
+  .detail .box { margin: 4px 0 8px; padding: 12px 14px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; }
+  .detail h4 { margin: 0 0 8px; font-size: 13px; }
+  .versions { display: grid; gap: 2px; margin: 0 0 2px; }
+  .versions div { height: 16px; border-radius: 2px; }
+  .vlabels { display: grid; gap: 2px; font-size: 9px; color: var(--muted); text-align: center; margin: 0 0 10px; white-space: nowrap; }
+  .reason { font-size: 12.5px; margin: 3px 0; white-space: normal; }
+  .reason .c { display: inline-flex; width: 14px; height: 14px; font-size: 9px; margin-right: 6px; vertical-align: -2px; cursor: default; }
+  .reason small { color: var(--muted); }
+
+  .method { margin-top: 18px; padding: 14px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; }
+  .method h3 { margin: 0 0 4px; }
+  .method p { font-size: 13px; color: var(--muted); }
+  .asm { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+  .asm > div { background: var(--code); border-radius: 6px; padding: 8px 10px; font: 11.5px/1.55 ui-monospace, Consolas, monospace; white-space: pre; overflow-x: auto; }
+  .asm b { display: block; font: 600 12px system-ui, sans-serif; margin-bottom: 4px; }
+  .asm .region { color: var(--muted); margin-top: 6px; }
+  .asm em { font-style: normal; color: var(--mark); }
+  .asm .note { white-space: normal; font-family: system-ui, sans-serif; color: var(--muted); }
+  #tip { position: fixed; pointer-events: none; background: var(--fg); color: var(--bg); font-size: 12px; padding: 4px 8px; border-radius: 4px; opacity: 0; transition: opacity .1s; z-index: 10; max-width: 420px; }
+  dl { margin: 0; } dt { font-weight: 600; margin-top: 10px; } dd { margin: 2px 0 0 0; max-width: 900px; }
+  table.about { border-collapse: collapse; font-size: 13px; margin: 6px 0 12px; }
+  table.about td, table.about th { border-bottom: 1px solid var(--border); padding: 3px 12px 3px 0; text-align: right; }
+  table.about td:first-child, table.about th:first-child { text-align: left; }
+  @media (forced-colors: active) { .c { border: 1px solid CanvasText; } }
+</style>
+</head>
+<body>
+<main>
+<h1>Which sidestep Hooks Are Safe for Each Windows Function</h1>
+<p class="lead">
+  For each exported function of seven Windows DLLs, this page shows which of sidestep's patch shapes and thread-safety protocols accept it, in every x64 build from Windows 10 1507 on.
+  The verdicts come from the library's own planning and checks, run on each build; see <a href="#about">how this page was made</a>.
+</p>
+
+<div class="row">
+  <span class="seg"><button id="all" class="on">All functions</button><button id="only-mine">My functions</button></span>
+  <input type="search" id="search" placeholder="Search a function, for example NtCreateFile">
+  <select id="module"><option value="">All DLLs</option></select>
+  <button class="linkish" id="edit-mine">Edit my functions</button>
+</div>
+<div id="mine">
+  <p class="label">One function per line, as <code>name</code> or <code>dll!name</code>. The list stays in this browser.</p>
+  <textarea id="mine-text" spellcheck="false"></textarea>
+</div>
+<div class="row"><span class="label">Protocols:</span><span id="protocols"></span></div>
+<div class="row"><span class="label">Options:</span>
+  <button class="pill" id="jumps">max_jumps_followed 16</button>
+  <button class="pill" id="inner">allow_inner_calls</button>
+</div>
+<div class="legend">
+  <span><span class="c g">✓</span>safe in every build</span>
+  <span><span class="c y">~</span>safe in some builds</span>
+  <span><span class="c r">✕</span>safe in no build</span>
+</div>
+<p class="count" id="count"></p>
+<div class="scroll"><div class="grid" id="grid"></div></div>
+<div class="more" id="more"></div>
+<div class="method" id="method"></div>
+
+<h2>What Each Column Checks</h2>
+<p>
+  Every column starts with planning, as <code>Transaction::prepare</code> runs it for a detour on the function.
+  Planning follows up to <code>max_jumps_followed</code> jumps from the function's address, then refuses the target if
+  the patch would overwrite instructions that do not decode or cannot be relocated,
+  if the function's code ends inside the patch (<code>TargetTooShort</code>),
+  if a call other than the last instruction lies inside it, unless <code>allow_inner_calls</code> is on (<code>InnerCall</code>),
+  or if a branch in the function lands inside it (<code>BranchIntoPatch</code>).
+  A function whose branches the library cannot all follow is refused with <code>UncheckedBranches</code>;
+  the page never sets <code>allow_unchecked_branches</code>, which accepts it.
+  A plan that succeeds is then checked by the column's protocol, as a commit checks it before writing anything.
+</p>
+<div id="rules"></div>
+
+<h2 id="about">How This Page Was Made</h2>
+<div id="about-text"></div>
+</main>
+<div id="tip"></div>
+
+<script>
+const DATA = /*DATA*/null;
+
+const SHAPE_RULES = {
+  Rel32: "A 5-byte <code>jmp rel32</code> to the hook's stub, which is allocated within 2 GB of the function.",
+  ShortJumpToPadding: "A 2-byte <code>jmp short</code> to padding before the function, where a 5-byte jump to the stub is written. The padding is the <code>int3</code> and <code>nop</code> bytes between the end of the previous function in the unwind table and the target; the column is refused with <code>NoPadding</code> when fewer than 5 such bytes lie within reach.",
+  Absolute14: "<code>jmp [rip]</code> followed by the stub's 8-byte address: 14 bytes, and the stub may lie anywhere.",
+  IndirectSlot: "A 6-byte <code>jmp [rip+x]</code> through the hook's switch, a pointer allocated within 2 GB of the function, so the call path has no stub.",
+};
+const PROTOCOL_RULES = {
+  SuspendAndRelocate: "Suspends every other thread, moves each thread stopped on the overwritten bytes to the matching instruction of the trampoline, writes the patch and resumes the threads. It has no checks before the commit, so its columns show planning alone.",
+  SpinGate: "Writes a 2-byte jump to itself over the first instruction, so arriving threads loop there, waits until no thread is on the rest of the overwritten bytes, writes them, then replaces the gate with the start of the patch. It refuses a target whose first instruction is shorter than 2 bytes or whose gate would cross a 64-byte cache line (<code>Unsupported</code>), and a target the commit itself runs while the gate is in place: the ntdll system-call stubs it calls (<code>UsedByCommit</code>).",
+  ExceptionGate: "Writes <code>hlt</code> over the first byte; a thread that reaches it faults, and sidestep's vectored exception handler sends it to the trampoline. It then writes the rest of the patch and replaces the <code>hlt</code>. It refuses a target that ntdll may run while it dispatches an exception (<code>ExceptionDispatch</code>): every function reachable from <code>KiUserExceptionDispatcher</code> through direct calls and jumps and through <code>[rip+x]</code> pointers. That set includes the structured exception handling that runs only after the vectored handlers decline, so it refuses more than strictly needed.",
+};
+const SHAPE_LABELS = { Rel32: "Rel32", ShortJumpToPadding: "Padding", Absolute14: "Abs14", IndirectSlot: "Slot" };
+const DURING_SUSPENDED = "Every other thread is suspended while the bytes change, and threads stopped on them are moved to the trampoline, so no thread sees a half-written patch.";
+
+const store = {
+  get(key, fallback) { try { const v = localStorage.getItem("hook-safety." + key); return v === null ? fallback : JSON.parse(v); } catch { return fallback; } },
+  set(key, value) { try { localStorage.setItem("hook-safety." + key, JSON.stringify(value)); } catch {} },
+};
+const state = {
+  shown: store.get("protocols", [true, true, true]),
+  jumps: store.get("jumps", true),
+  inner: store.get("inner", false),
+  mineOnly: false,
+  mine: store.get("mine", ""),
+  search: "",
+  module: "",
+  limit: 200,
+  open: null,
+};
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const GLYPH = { g: "✓", y: "~", r: "✕", n: "" };
+const VERDICT = { g: "safe in every build", y: "safe in some builds", r: "safe in no build", n: "no build" };
+
+function combo() { return (state.jumps ? 2 : 0) + (state.inner ? 1 : 0); }
+
+/** The cell of row `row` at version entry `entry`, for column `column` under the current options: [[reason, count], ...]. */
+function cellOf(entry, column) { return DATA.cells[DATA.combos[DATA.records[entry[1]][combo()]][column]]; }
+
+function verdictOf(cell) {
+  let ok = 0, total = 0;
+  for (const [reason, count] of cell) { total += count; if (DATA.reasons[reason] === "ok") ok += count; }
+  return total === 0 ? "n" : ok === total ? "g" : ok === 0 ? "r" : "y";
+}
+
+function rowVerdict(row, column) {
+  let seen = new Set();
+  for (const entry of row[3]) seen.add(verdictOf(cellOf(entry, column)));
+  seen.delete("n");
+  if (seen.size === 0) return "n";
+  if (seen.size === 1) return [...seen][0];
+  return "y";
+}
+
+function describe(reason) {
+  const text = DATA.reasons[reason];
+  if (text === "ok") return "safe";
+  const parts = text.split(";");
+  if (parts[0] === "unresolved") return `ends up in <code>${esc(parts[1])}</code>, which this page does not cover`;
+  if (parts[0] === "lands") return `ends up in <code>${esc(parts[1])}</code>`;
+  const [, kind, strategy, offset, instruction, note] = parts;
+  let s = `refused${strategy ? " by " + esc(strategy) : ""}: ${esc(DATA.kinds[kind] || kind)} (<code>${esc(kind)}</code>)`;
+  if (offset) s += ` at ${esc(offset)}`;
+  if (instruction) s += `, a <code>${esc(instruction)}</code>`;
+  if (note) s += `; ${esc(note)}`;
+  return s;
+}
+
+function columns() {
+  const parts = ["minmax(170px, 230px)"];
+  for (let p = 0; p < 3; p++) {
+    parts.push(state.shown[p] ? "6px" : "0px");
+    for (let s = 0; s < 4; s++) parts.push(state.shown[p] ? "minmax(36px, 1fr)" : "0px");
+  }
+  return parts.join(" ");
+}
+
+function mineSet() {
+  return new Set(state.mine.split(/\r?\n/).map(s => s.trim().toLowerCase()).filter(Boolean));
+}
+
+function filtered() {
+  const query = state.search.trim().toLowerCase();
+  const mine = state.mineOnly ? mineSet() : null;
+  return DATA.rows.filter(row => {
+    if (state.module && row[1] !== state.module) return false;
+    if (query && !row[0].toLowerCase().includes(query)) return false;
+    if (mine && !mine.has(row[0].toLowerCase()) && !mine.has(`${row[1]}!${row[0]}`.toLowerCase()) && !mine.has(`${row[1]}.dll!${row[0]}`.toLowerCase())) return false;
+    return true;
+  });
+}
+
+let visible = [];
+function build() {
+  const rows = filtered();
+  visible = rows.slice(0, state.limit);
+  $("count").innerHTML = `<b>${rows.length.toLocaleString()}</b> of ${DATA.rows.length.toLocaleString()} functions`;
+  let h = `<div></div>`;
+  for (let p = 0; p < 3; p++) h += `<div></div><div class="group${state.shown[p] ? "" : " hidden"}" data-p="${p}" style="grid-column: span 4">${DATA.protocols[p]}</div>`;
+  h += `<div class="fnh">Function</div>`;
+  for (let p = 0; p < 3; p++) {
+    h += `<div></div>`;
+    for (let s = 0; s < 4; s++) h += `<div class="shape${state.shown[p] ? "" : " hidden"}" data-p="${p}" data-s="${s}" data-tip="${DATA.shapes[s]} under ${DATA.protocols[p]}: click for its patch">${SHAPE_LABELS[DATA.shapes[s]]}</div>`;
+  }
+  visible.forEach((row, i) => {
+    h += `<div class="fn" data-row="${i}"><b>${esc(row[0])}</b><span>${esc(row[1])}${row[2] ? " · " + esc(row[2]) : ""}</span></div>`;
+    for (let p = 0; p < 3; p++) {
+      h += `<div></div>`;
+      for (let s = 0; s < 4; s++) {
+        const v = rowVerdict(row, p * 4 + s);
+        h += `<div class="c ${v}${state.shown[p] ? "" : " hidden"}" data-p="${p}" data-s="${s}" data-row="${i}" data-tip="${esc(row[0])} · ${DATA.protocols[p]} · ${DATA.shapes[s]}: ${VERDICT[v]}">${GLYPH[v]}</div>`;
+      }
+    }
+    h += `<div class="detail" id="d${i}"><div class="box"></div></div>`;
+  });
+  $("grid").innerHTML = h;
+  $("grid").style.gridTemplateColumns = columns();
+  $("more").innerHTML = rows.length > state.limit ? `<button id="show-more">Show ${Math.min(200, rows.length - state.limit)} more</button>` : "";
+  if (state.open) {
+    const i = visible.indexOf(state.open.row);
+    if (i >= 0) showDetail(i, state.open.cells);
+  }
+}
+
+/** Groups consecutive versions whose reasons are the same. */
+function versionGroups(row, column) {
+  const labels = DATA.versions, groups = [];
+  for (const entry of row[3]) {
+    const cell = cellOf(entry, column);
+    const key = JSON.stringify(cell);
+    const last = groups[groups.length - 1];
+    if (last && last.key === key && last.to === entry[0] - 1) { last.to = entry[0]; continue; }
+    groups.push({ key, from: entry[0], to: entry[0], cell });
+  }
+  return groups.map(g => ({ ...g, label: g.from === g.to ? labels[g.from] : `${labels[g.from]} to ${labels[g.to]}` }));
+}
+
+function reasonLines(cell) {
+  const total = cell.reduce((sum, [, count]) => sum + count, 0);
+  return cell.map(([reason, count]) => {
+    const v = DATA.reasons[reason] === "ok" ? "g" : "r";
+    return `<span class="c ${v}">${GLYPH[v]}</span>${describe(reason)} <small>(${count === total ? (count === 1 ? "the only build" : `all ${count} builds`) : `${count} of ${total} builds`})</small>`;
+  });
+}
+
+function showDetail(i, cells) {
+  const row = visible[i];
+  state.open = { row, cells };
+  const d = $("d" + i);
+  const n = DATA.versions.length;
+  let h = `<h4>${esc(row[0])}: ${cells.length === 1 ? DATA.protocols[cells[0][0]] + " · " + DATA.shapes[cells[0][1]] : "every visible column"}</h4>`;
+  for (const [p, s] of cells) {
+    const column = p * 4 + s;
+    if (cells.length > 1) h += `<p class="reason"><b>${DATA.protocols[p]} · ${DATA.shapes[s]}</b></p>`;
+    if (cells.length === 1) {
+      const byVersion = new Map(row[3].map(entry => [entry[0], verdictOf(cellOf(entry, column))]));
+      h += `<div class="versions" style="grid-template-columns: repeat(${n}, 1fr)">${DATA.versions.map((_, k) => `<div class="${byVersion.get(k) || "n"}" data-tip="${DATA.versions[k]}: ${VERDICT[byVersion.get(k) || "n"]}"></div>`).join("")}</div>`;
+      h += `<div class="vlabels" style="grid-template-columns: repeat(${n}, 1fr)">${DATA.versions.map(x => `<span>${x}</span>`).join("")}</div>`;
+    }
+    for (const group of versionGroups(row, column)) {
+      const lines = reasonLines(group.cell);
+      h += `<p class="reason">${group.label}:</p>` + lines.map(l => `<p class="reason" style="margin-left: 14px">${l}</p>`).join("");
+    }
+  }
+  d.querySelector(".box").innerHTML = h;
+  document.querySelectorAll(".detail.open").forEach(x => { if (x !== d) x.classList.remove("open"); });
+  d.classList.add("open");
+}
+
+function listingHtml(lines) {
+  return lines.map(l => l.changed ? `<em>${esc(l.text)}</em>` : esc(l.text)).join("\n");
+}
+
+function showMethod(p, s) {
+  const m = $("method");
+  const shape = DATA.shapes[s], protocol = DATA.protocols[p];
+  const listing = DATA.listings && DATA.listings.shapes.find(x => x.shape === shape);
+  let h = `<h3>${shape} under ${protocol}</h3><p>${SHAPE_RULES[shape]} ${PROTOCOL_RULES[protocol]}</p>`;
+  if (!listing) { m.innerHTML = h + `<p>No listing is available.</p>`; return; }
+  if (listing.error) { m.innerHTML = h + `<p>The listing's function was refused: ${esc(listing.error)}</p>`; return; }
+  const during = { SuspendAndRelocate: null, SpinGate: "spin_gate", ExceptionGate: "exception_gate" }[protocol];
+  const box = (title, state) => `<div><b>${title}</b>` + listing.regions.map(r =>
+    `<div class="region">${esc(r.label)}:</div>` + (state ? listingHtml(r[state]) : `<span class="note">${DURING_SUSPENDED}</span>`)).join("") + `</div>`;
+  h += `<p>The patch on <code>${esc(DATA.listings.function)}</code> in ${esc(DATA.listings.module)} ${esc(DATA.listings.build)}, as the library plans it; changed bytes are highlighted.</p>`;
+  h += `<div class="asm">${box("Before", "before")}${box("During", during)}${box("After", "after")}</div>`;
+  m.innerHTML = h;
+}
+
+function protocolToggles() {
+  $("protocols").innerHTML = DATA.protocols.map((p, k) => `<button class="pill ${state.shown[k] ? "on" : ""}" data-toggle="${k}">${p}</button>`).join(" ");
+}
+function optionToggles() {
+  $("jumps").classList.toggle("on", state.jumps);
+  $("inner").classList.toggle("on", state.inner);
+}
+
+function rules() {
+  let h = "";
+  for (const p of DATA.protocols) h += `<h3>${p}</h3><p>${PROTOCOL_RULES[p]}</p>`;
+  for (const s of DATA.shapes) h += `<h3>${s}</h3><p>${SHAPE_RULES[s]}</p>`;
+  $("rules").innerHTML = h;
+}
+
+function about() {
+  const a = DATA.about;
+  const modules = Object.entries(a.modules);
+  let h = `<p>Generated on ${a.generated}${a.limited ? ", from only the newest builds of each DLL (a trial run)" : ""}.</p>`;
+  h += `<table class="about"><tr><th>DLL</th><th>x64 builds</th><th>probed</th><th>without a PDB</th><th>copy differs in bytes</th><th>left out: Winbindex lacks their size</th></tr>`;
+  for (const [m, x] of modules) h += `<tr><td>${m}</td><td>${x.builds}</td><td>${x.probed}</td><td>${x.without_pdb}</td><td>${x.bytes_differ}</td><td>${x.not_listed_fully}</td></tr>`;
+  h += `</table><dl>`;
+  h += `<dt>Data sources</dt><dd><a href="https://winbindex.m417z.com/">Winbindex</a> lists every build of each DLL and the Windows versions that shipped it. Each build and its PDB come from Microsoft's symbol server. A build is used if its SHA-256 matches Winbindex's. The symbol server's copy of some builds differs from the shipped file, at least in its signature; such a copy, counted in the table, is used if its PE timestamp and image size match Winbindex's and any difference in file size lies in the signature, which ends the file. The timestamp of a Windows 10 or later build is <a href="https://devblogs.microsoft.com/oldnewthing/20180103-00/?p=97705">a hash of its image</a>.</dd>`;
+  h += `<dt>The probe</dt><dd>A Rust program in <code>tools/hook-safety/probe</code> maps each build into its own process the way the loader does (sections, relocations, protections) and never runs it. It then runs the library's <code>Transaction::prepare</code> for every export, patch shape and option set, and each protocol's check on the plan. It copies none of the library's rules. The only stand-ins are the imports, whose slots point at placeholders, and the code the commit runs, which comes from the mapped ntdll through <code>NtdllExports::code_in_image</code>; <code>ExceptionGate</code> is checked against the mapped ntdll's dispatch code through <code>ExceptionGate::check_with</code>.</dd>`;
+  h += `<dt>Verdicts</dt><dd>A version is green when every build of it that has the function accepts it, red when none does, and yellow otherwise. A cell is green or red when every version is, and yellow otherwise.</dd>`;
+  h += `<dt>Functions in other DLLs</dt><dd>A forwarded export, such as <code>kernel32!HeapAlloc</code>, takes the verdict of the function it forwards to. So does a stub that only jumps through an import when <code>max_jumps_followed</code> is 16. They are matched by Windows version, not by update, so every build of the target in that version counts. API set names are resolved with this machine's API set map.</dd>`;
+  h += `<dt>Padding cross-check</dt><dd>Every padding that <code>ShortJumpToPadding</code> picked was checked against the public symbols of its build's PDB; regeneration fails if a symbol lies inside one.</dd>`;
+  h += `<dt>Not covered</dt><dd>32-bit x86, ARM64 and WoW64; functions that are neither exported nor listed in <code>pdb-functions.txt</code>; <code>PlainWrite</code>, which leaves thread safety to the caller; a padding or slot address given with <code>patch_shape_address</code>. <code>ExceptionGate</code>'s check covers ntdll only: calls through registers, such as into other vectored handlers, are not followed, and the Control Flow Guard pointers keep the values in the file. Delay-loaded imports keep their loader stubs.</dd>`;
+  if (a.failed.length) h += `<dt>Builds that could not be probed</dt><dd>${a.failed.map(esc).join("<br>")}</dd>`;
+  h += `</dl>`;
+  $("about-text").innerHTML = h;
+}
+
+function init() {
+  const modules = [...new Set(DATA.rows.map(r => r[1]))].sort();
+  $("module").innerHTML += modules.map(m => `<option>${m}</option>`).join("");
+  $("mine-text").value = state.mine;
+  protocolToggles(); optionToggles(); rules(); about(); build();
+  showMethod(state.shown.indexOf(true), 0);
+}
+
+document.addEventListener("click", e => {
+  const t = e.target.closest("[data-toggle],.c,.fn,.shape,#show-more,#all,#only-mine,#edit-mine,#jumps,#inner");
+  if (!t) return;
+  if (t.id === "show-more") { state.limit += 200; build(); return; }
+  if (t.id === "all" || t.id === "only-mine") {
+    state.mineOnly = t.id === "only-mine";
+    $("all").classList.toggle("on", !state.mineOnly); $("only-mine").classList.toggle("on", state.mineOnly);
+    if (state.mineOnly && !state.mine.trim()) $("mine").classList.add("open");
+    state.limit = 200; build(); return;
+  }
+  if (t.id === "edit-mine") { $("mine").classList.toggle("open"); return; }
+  if (t.id === "jumps" || t.id === "inner") {
+    state[t.id] = !state[t.id]; store.set(t.id, state[t.id]); optionToggles(); build(); return;
+  }
+  if (t.dataset.toggle !== undefined) {
+    const k = +t.dataset.toggle;
+    if (state.shown.filter(Boolean).length === 1 && state.shown[k]) return;
+    state.shown[k] = !state.shown[k];
+    store.set("protocols", state.shown);
+    protocolToggles();
+    document.querySelectorAll(`#grid [data-p="${k}"]`).forEach(x => x.classList.toggle("hidden", !state.shown[k]));
+    $("grid").style.gridTemplateColumns = columns();
+    return;
+  }
+  if (t.classList.contains("c") && t.dataset.row !== undefined) {
+    document.querySelectorAll(".c.sel").forEach(x => x.classList.remove("sel"));
+    t.classList.add("sel");
+    showDetail(+t.dataset.row, [[+t.dataset.p, +t.dataset.s]]);
+  } else if (t.classList.contains("fn")) {
+    const cells = [];
+    for (let p = 0; p < 3; p++) if (state.shown[p]) for (let s = 0; s < 4; s++) cells.push([p, s]);
+    showDetail(+t.dataset.row, cells);
+  } else if (t.classList.contains("shape")) {
+    showMethod(+t.dataset.p, +t.dataset.s);
+    $("method").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+});
+let searchTimer;
+$("search").addEventListener("input", e => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.search = e.target.value; state.limit = 200; build(); }, 150); });
+$("module").addEventListener("change", e => { state.module = e.target.value; state.limit = 200; build(); });
+$("mine-text").addEventListener("input", e => { state.mine = e.target.value; store.set("mine", state.mine); if (state.mineOnly) build(); });
+document.addEventListener("mouseover", e => {
+  const t = e.target.closest("[data-tip]"), tip = $("tip");
+  if (!t) { tip.style.opacity = 0; return; }
+  tip.textContent = t.dataset.tip; tip.style.opacity = 1;
+});
+document.addEventListener("mousemove", e => { const tip = $("tip"); tip.style.left = (e.clientX + 12) + "px"; tip.style.top = (e.clientY + 14) + "px"; });
+
+init();
+</script>
+</body>
+</html>

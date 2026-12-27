@@ -47,4 +47,6 @@ pub use error::{Error, ErrorKind, InstructionBytes, Result};
 pub use function::Function;
 pub use memory::NearPool;
 pub use patch::{CheckContext, PlainWrite};
-pub use transaction::{CommitError, ContextHookOptions, Hook, InstallOptions, Plan, Sidestep, Transaction};
+pub use transaction::{
+    CommitError, ContextHookOptions, Hook, InstallOptions, Plan, Sidestep, Transaction, resolve_target,
+};

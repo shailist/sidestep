@@ -18,6 +18,11 @@ Not written yet: custom strategies from C and C++.
 sidestep never panics: a test checks that its static library has no code that can reach the panic handler.
 The design is in [docs/design.md](docs/design.md).
 
+[Which hooks are safe for each Windows function](https://shailist.github.io/sidestep/hook-safety.html)
+shows which patch shapes and protocols accept each exported function of seven system DLLs, in every x64 build since Windows 10 1507.
+The library's own planning and checks produce it; [tools/hook-safety](tools/hook-safety/README.md) explains how.
+A commit that changes what planning or a protocol check accepts regenerates the page.
+
 | Crate | Contents | State |
 |---|---|---|
 | `sidestep-core` | Transactions, plans, the hook handles, strategy traits, `NearPool`, `PlainWrite`, errors | Detours and context hooks done |

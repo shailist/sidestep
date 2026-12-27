@@ -1,0 +1,9 @@
+# Functions the page covers that their DLL does not export, found by name in each build's PDB.
+# One `dll!Class::Method` per line.
+# The DXGI swap-chain methods are the ones overlays commonly hook.
+dxgi.dll!CDXGISwapChain::Present
+dxgi.dll!CDXGISwapChain::Present1
+dxgi.dll!CDXGISwapChain::ResizeBuffers
+dxgi.dll!CDXGISwapChain::ResizeBuffers1
+dxgi.dll!CDXGISwapChain::ResizeTarget
+dxgi.dll!CDXGISwapChain::SetFullscreenState

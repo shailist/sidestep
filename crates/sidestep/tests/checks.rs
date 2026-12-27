@@ -6,7 +6,8 @@
 use core::ffi::CStr;
 use sidestep::{
     Architecture, Detour, EmptyFunctionTable, ErrorKind, ExceptionGate, FunctionTable, ImageUnwindTables, NearPool,
-    NtdllExports, PlainWrite, Sidestep, SpinGate, SuspendAndRelocate, ThreadSafety, X64,
+    NtdllExports, PlainWrite, Sidestep, SpinGate, SuspendAndRelocate, ThreadSafety, X64, exception_dispatch_code,
+    resolve_target,
 };
 use sidestep_core::branches::check_branches;
 use sidestep_core::os::SystemCalls;
@@ -33,6 +34,10 @@ core::arch::global_asm!(
     "    add eax, edx",
     "    ret",
     "    .space 8, 0xCC",
+    ".globl sidestep_check_jump",
+    "sidestep_check_jump:",
+    "    jmp sidestep_check_straight",
+    "    .space 8, 0xCC",
 );
 
 type Binary = unsafe extern "C" fn(i32, i32) -> i32;
@@ -40,6 +45,7 @@ type Binary = unsafe extern "C" fn(i32, i32) -> i32;
 unsafe extern "C" {
     fn sidestep_check_loop(a: i32, b: i32) -> i32;
     fn sidestep_check_straight(a: i32, b: i32) -> i32;
+    fn sidestep_check_jump(a: i32, b: i32) -> i32;
 }
 
 fn system() -> NtdllExports {
@@ -191,6 +197,40 @@ fn other_protocols_accept_the_targets_the_gates_refuse() {
         };
         assert!(protocol.check(&sidestep.check_context(), writes.writes()).is_ok());
     }
+}
+
+#[test]
+fn the_code_in_an_ntdll_image_is_the_code_the_strategy_runs() {
+    // SAFETY: the loaded ntdll is a whole image.
+    let ranges = unsafe { NtdllExports::code_in_image(module_base(c"ntdll.dll")) }.unwrap();
+    let system = system();
+    assert!(ranges.iter().all(|range| system.runs_code_in(*range)));
+    let close = export(c"ntdll.dll", c"NtClose");
+    assert!(ranges.iter().any(|range| range.contains(close)));
+}
+
+#[test]
+fn exception_gates_check_against_the_dispatch_code_they_are_given() {
+    static DETOUR: Detour<Binary> = Detour::new();
+    let sidestep = instance(&ImageUnwindTables);
+    let mut transaction = sidestep.transaction();
+    // SAFETY: the plan is only checked, never committed.
+    unsafe { transaction.install_at(&DETOUR, export(c"ntdll.dll", c"NtContinue"), never_called as Binary) }.unwrap();
+    let plan = transaction.prepare().unwrap();
+    let gate = ExceptionGate::new();
+    assert!(gate.check_with(plan.writes(), &[]).is_ok());
+    let dispatch = exception_dispatch_code(&sidestep.check_context(), module_base(c"ntdll.dll")).unwrap();
+    let error = gate.check_with(plan.writes(), &dispatch).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ExceptionDispatch);
+}
+
+#[test]
+fn resolve_target_follows_jumps_up_to_the_limit() {
+    let system = system();
+    let jump = sidestep_check_jump as Binary as usize as u64;
+    let straight = sidestep_check_straight as Binary as usize as u64;
+    assert_eq!(resolve_target(&X64, &system, jump, 0).unwrap(), jump);
+    assert_eq!(resolve_target(&X64, &system, jump, 16).unwrap(), straight);
 }
 
 /// Measures the branch check on every exported function of three system DLLs.
