@@ -25,8 +25,9 @@ impl PatchShape for Rel32 {
     }
 
     fn encode(&self, target: u64, destination: u64, out: &mut PatchBytes) -> Result<()> {
-        let displacement = Displacement::Rel32
-            .between(target + Self::LEN as u64, destination)
+        let displacement = target
+            .checked_add(Self::LEN as u64)
+            .and_then(|end| Displacement::Rel32.between(end, destination))
             .ok_or(Error::new(ErrorKind::OutOfRange).at(target).in_strategy(self.name()))?;
         out.extend(&[0xE9])?;
         out.extend(&(displacement as i32).to_le_bytes())

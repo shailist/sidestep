@@ -6,17 +6,34 @@
 //! The crate is empty on other targets, so the rest of the workspace still builds there.
 
 #![no_std]
+// sidestep never panics: every failure is handled or returned as an error.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )
+)]
 
 extern crate alloc;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod imp {
+    pub mod heap;
     pub mod ntdll;
     pub mod pe;
     pub mod peb;
     pub mod protocol;
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use imp::heap::PrivateHeap;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use imp::ntdll::NtdllExports;
 #[cfg(all(windows, target_arch = "x86_64"))]

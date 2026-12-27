@@ -38,18 +38,19 @@ impl PatchBytes {
     /// Appends `bytes`, or fails with [`ErrorKind::InvalidArgument`] if they do not fit.
     pub fn extend(&mut self, bytes: &[u8]) -> Result<()> {
         let start = self.len as usize;
-        let end = start + bytes.len();
-        if end > Self::CAPACITY {
+        let end = start.checked_add(bytes.len());
+        let destination = end.and_then(|end| self.bytes.get_mut(start..end));
+        let (Some(end), Some(destination)) = (end, destination) else {
             return Err(Error::new(ErrorKind::InvalidArgument));
-        }
-        self.bytes[start..end].copy_from_slice(bytes);
+        };
+        destination.copy_from_slice(bytes);
         self.len = end as u8;
         Ok(())
     }
 
     /// The stored bytes.
     pub fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len as usize]
+        self.bytes.get(..self.len as usize).unwrap_or_default()
     }
 
     /// The number of stored bytes.
@@ -121,6 +122,29 @@ pub struct Relocated {
     pub map: Vec<(u32, u32)>,
 }
 
+/// What a context hook's entry code calls, and what it reports as the interrupted instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextEntryRequest {
+    /// The hooked instruction's address, reported to the callback as the instruction pointer.
+    pub target: u64,
+    /// The callback, a [`crate::context::ContextFunction`].
+    pub function: u64,
+    /// The pointer passed to the callback as its second argument.
+    pub user_data: u64,
+    /// Whether the entry saves and restores the vector registers around the callback.
+    pub save_vector_registers: bool,
+}
+
+/// The entry code of a context hook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextEntryCode {
+    /// The encoded code.
+    /// It ends by falling through to whatever follows it, which is where the core places the trampoline.
+    pub code: Vec<u8>,
+    /// The offset in `code` where the stub enters.
+    pub entry_offset: usize,
+}
+
 /// The machine-code operations the core needs.
 ///
 /// None of these methods runs on a critical path, so they may allocate.
@@ -152,6 +176,13 @@ pub trait Architecture: Send + Sync {
 
     /// Encodes, into `out`, a stub at `stub` that jumps to the address stored in the 8-byte switch at `switch`.
     fn encode_stub(&self, stub: u64, switch: u64, out: &mut PatchBytes) -> Result<()>;
+
+    /// Encodes the entry code of a context hook, to be placed at `address`.
+    ///
+    /// The entry saves the interrupted code's registers into the architecture's context structure,
+    /// calls the callback with it, restores the registers from it, and falls through to the code that follows it.
+    /// The length of the code must not depend on `address`.
+    fn encode_context_entry(&self, request: &ContextEntryRequest, address: u64) -> Result<ContextEntryCode>;
 }
 
 /// The patch-shape strategy: which jump is written at a target.

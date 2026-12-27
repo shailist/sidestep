@@ -8,18 +8,25 @@ where memory goes, which patch is written, how other threads are handled, and wh
 Changes are planned without side effects, then applied all at once or not at all.
 
 **Status:** early development.
-Detours install, pause, resume and remove end to end, under all four thread-safety protocols:
+Detours and context hooks install, pause, resume and remove end to end, under all four thread-safety protocols:
 `PlainWrite`, `SuspendAndRelocate`, `SpinGate` and `ExceptionGate`.
-Not written yet: the other patch shapes, context hooks, and the C and C++ interfaces.
+C and C++ programs can do all of this through the C interface and the C++ wrapper.
+Not written yet: the other patch shapes, and custom strategies from C and C++.
+sidestep's own code never panics.
+Until sidestep has its own x64 decoder, a panic can still start in iced-x86's internal checks, and it ends the process.
 The design is in [docs/design.md](docs/design.md).
 
 | Crate | Contents | State |
 |---|---|---|
-| `sidestep-core` | Transactions, plans, the detour handle, strategy traits, `NearPool`, `PlainWrite`, errors | Detours done |
-| `sidestep-x64` | Decoding, relocation, stubs and patch shapes for x64 | `Rel32` done |
+| `sidestep-core` | Transactions, plans, the hook handles, strategy traits, `NearPool`, `PlainWrite`, errors | Detours and context hooks done |
+| `sidestep-x64` | Decoding, relocation, stubs, context-hook entry code and patch shapes for x64 | `Rel32` and context hooks done |
 | `sidestep-windows` | System calls and the thread-safety protocols that need the OS | `NtdllExports` and the three coordinated protocols done |
 | `sidestep` | The public Rust crate | Wiring and end-to-end tests done |
-| `sidestep-ffi` | The C ABI and static library | Not started |
+| `sidestep-ffi` | The C interface, from which cbindgen generates `include/sidestep.h` | Done, with the built-in strategies |
+| `sidestep-c` | The static library for C and C++, with a private-heap allocator and a panic handler | Done |
+| `sidestep-c-tests` | Tests of the C interface and the C++ wrapper, written in C and C++ | Done |
+
+`include/sidestep.hpp` is the header-only C++17 wrapper, which needs no exceptions.
 
 ## Building
 
@@ -28,7 +35,17 @@ cargo test --workspace
 ```
 
 The toolchain is pinned in `rust-toolchain.toml`.
+Running the tests also compiles C and C++ files with the MSVC compiler, which the Rust MSVC toolchain already requires.
 [verification/tla](verification/tla/README.md) holds the TLA+ models of the protocols.
+
+C and C++ programs include `include/sidestep.h` or `include/sidestep.hpp`, and link the static library that this command builds as `target/release/sidestep_c.lib`:
+
+```
+cargo build -p sidestep-c --release
+```
+
+If `include/sidestep.h` is out of date, a test fails.
+To regenerate it, run `cargo test -p sidestep-ffi --test header` with `SIDESTEP_UPDATE_HEADER=1`.
 
 ## License
 

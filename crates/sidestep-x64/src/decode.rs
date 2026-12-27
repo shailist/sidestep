@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
-use sidestep_core::{Error, ErrorKind, Result};
+use sidestep_core::{Error, ErrorKind, Result, fallible};
 
 /// Decodes whole instructions from `code`, which is the memory at `address`,
 /// until they cover at least `min_len` bytes.
@@ -17,16 +17,17 @@ pub fn decode_covering(code: &[u8], address: u64, min_len: usize) -> Result<Vec<
     let mut covered = 0usize;
     while covered < min_len {
         if !decoder.can_decode() {
-            return Err(Error::new(ErrorKind::InvalidArgument).at(address + covered as u64));
+            return Err(Error::new(ErrorKind::InvalidArgument).at(address.wrapping_add(covered as u64)));
         }
         let instruction = decoder.decode();
-        let bytes = &code[covered..(covered + instruction.len()).min(code.len())];
+        let end = covered.saturating_add(instruction.len()).min(code.len());
+        let bytes = code.get(covered..end).unwrap_or_default();
         if instruction.is_invalid() {
             return Err(Error::new(ErrorKind::InvalidInstruction)
                 .at(instruction.ip())
                 .with_instruction(bytes));
         }
-        covered += instruction.len();
+        covered = covered.saturating_add(instruction.len());
         let falls_through = !matches!(
             instruction.flow_control(),
             FlowControl::Return
@@ -40,7 +41,7 @@ pub fn decode_covering(code: &[u8], address: u64, min_len: usize) -> Result<Vec<
                 .at(instruction.ip())
                 .with_instruction(bytes));
         }
-        instructions.push(instruction);
+        fallible::push(&mut instructions, instruction)?;
     }
     Ok(instructions)
 }

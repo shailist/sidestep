@@ -84,7 +84,7 @@ pub unsafe fn write_patches(system: &dyn SystemCalls, writes: &[PatchWrite]) -> 
     for (index, write) in writes.iter().enumerate() {
         // SAFETY: forwarded from the caller; the expected bytes were checked above.
         if let Err(error) = unsafe { write_bytes(system, write.address, write.new.as_slice()) } {
-            for done in writes[..index].iter().rev() {
+            for done in writes.iter().take(index).rev() {
                 // SAFETY: restores bytes this function wrote a moment ago.
                 if unsafe { write_bytes(system, done.address, done.expected.as_slice()) }.is_err() {
                     return Err(Error::new(ErrorKind::PartiallyApplied).at(done.address));

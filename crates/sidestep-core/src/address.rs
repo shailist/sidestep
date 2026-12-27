@@ -50,7 +50,7 @@ impl Displacement {
     /// Memory searches use this window, so it never includes addresses that are reachable only by wrapping.
     pub const fn window(self, instruction_end: u64) -> AddressRange {
         let start = instruction_end.saturating_sub(self.min().unsigned_abs());
-        let end = instruction_end.saturating_add(self.max() as u64 + 1);
+        let end = instruction_end.saturating_add((self.max() as u64).saturating_add(1));
         AddressRange { start, end }
     }
 }
@@ -84,7 +84,7 @@ impl AddressRange {
 
     /// Returns the number of addresses in the range.
     pub const fn len(&self) -> u64 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     /// Returns whether the range holds no addresses.

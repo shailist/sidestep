@@ -13,7 +13,7 @@ pub fn find_free_block(system: &dyn SystemCalls, window: AddressRange, near: u64
     let up = search_up(system, window, near, size, granularity)?;
     let down = search_down(system, window, near, size, granularity)?;
     match (up, down) {
-        (Some(up), Some(down)) => Ok(if up - near <= near - down { up } else { down }),
+        (Some(up), Some(down)) => Ok(if up.abs_diff(near) <= near.abs_diff(down) { up } else { down }),
         (Some(found), None) | (None, Some(found)) => Ok(found),
         (None, None) => Err(Error::new(ErrorKind::NoMemory).at(near)),
     }
@@ -67,14 +67,16 @@ fn search_down(
         let Some(latest) = top.checked_sub(size) else {
             return Ok(None);
         };
-        let candidate = latest - latest % granularity;
+        let Some(candidate) = latest.checked_rem(granularity).map(|remainder| latest.wrapping_sub(remainder)) else {
+            return Ok(None);
+        };
         // Each step lowers the candidate; the check guards the loop against an OS that reports inconsistent regions.
         if candidate < window.start || candidate >= previous {
             return Ok(None);
         }
         previous = candidate;
         let region = system.query(candidate)?;
-        if region.state == RegionState::Free && region.range.end >= candidate + size {
+        if region.state == RegionState::Free && candidate.checked_add(size).is_some_and(|end| region.range.end >= end) {
             return Ok(Some(candidate));
         }
         top = if region.state == RegionState::Free {
@@ -93,12 +95,7 @@ fn first_fit(range: AddressRange, size: u64, granularity: u64) -> Option<u64> {
 }
 
 fn align_up(value: u64, granularity: u64) -> Option<u64> {
-    let remainder = value % granularity;
-    if remainder == 0 {
-        Some(value)
-    } else {
-        value.checked_add(granularity - remainder)
-    }
+    value.checked_next_multiple_of(granularity)
 }
 
 #[cfg(test)]

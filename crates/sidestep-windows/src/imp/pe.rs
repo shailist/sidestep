@@ -18,35 +18,38 @@ const EXPORT_ADDRESS_OF_NAME_ORDINALS: usize = 0x24;
 /// `base` must be the base address of a loaded 64-bit PE image that stays loaded while this runs.
 pub unsafe fn find_export(base: u64, name: &str) -> Option<u64> {
     let base = base as usize;
+    // Offsets inside a loaded image cannot pass the end of the address space, so wrapping never happens.
+    let at = |address: usize, offset: usize| address.wrapping_add(offset);
     // SAFETY: the caller guarantees `base` is a loaded image, so its headers and export directory are mapped
     // and the offsets read from them stay inside the image.
     unsafe {
-        let nt = base + *((base + DOS_E_LFANEW) as *const u32) as usize;
-        let directory = nt + NT_OPTIONAL_HEADER + OPTIONAL_EXPORT_DIRECTORY;
-        let export_rva = *(directory as *const u32) as usize;
-        let export_size = *((directory + 4) as *const u32) as usize;
+        let read_u32 = |address: usize| *(address as *const u32) as usize;
+        let nt = at(base, read_u32(at(base, DOS_E_LFANEW)));
+        let directory = at(nt, NT_OPTIONAL_HEADER + OPTIONAL_EXPORT_DIRECTORY);
+        let export_rva = read_u32(directory);
+        let export_size = read_u32(at(directory, 4));
         if export_rva == 0 {
             return None;
         }
-        let exports = base + export_rva;
-        let count = *((exports + EXPORT_NUMBER_OF_NAMES) as *const u32) as usize;
-        let functions = base + *((exports + EXPORT_ADDRESS_OF_FUNCTIONS) as *const u32) as usize;
-        let names = base + *((exports + EXPORT_ADDRESS_OF_NAMES) as *const u32) as usize;
-        let ordinals = base + *((exports + EXPORT_ADDRESS_OF_NAME_ORDINALS) as *const u32) as usize;
+        let exports = at(base, export_rva);
+        let count = read_u32(at(exports, EXPORT_NUMBER_OF_NAMES));
+        let functions = at(base, read_u32(at(exports, EXPORT_ADDRESS_OF_FUNCTIONS)));
+        let names = at(base, read_u32(at(exports, EXPORT_ADDRESS_OF_NAMES)));
+        let ordinals = at(base, read_u32(at(exports, EXPORT_ADDRESS_OF_NAME_ORDINALS)));
 
         // Names are sorted in ASCII order, as the PE format requires, so a binary search finds the name.
         let (mut low, mut high) = (0usize, count);
         while low < high {
-            let middle = low + (high - low) / 2;
-            let entry_name = base + *((names + middle * 4) as *const u32) as usize;
+            let middle = at(low, high.wrapping_sub(low) / 2);
+            let entry_name = at(base, read_u32(at(names, middle.wrapping_mul(4))));
             match compare_c_string(entry_name as *const u8, name.as_bytes()) {
-                core::cmp::Ordering::Less => low = middle + 1,
+                core::cmp::Ordering::Less => low = at(middle, 1),
                 core::cmp::Ordering::Greater => high = middle,
                 core::cmp::Ordering::Equal => {
-                    let ordinal = *((ordinals + middle * 2) as *const u16) as usize;
-                    let rva = *((functions + ordinal * 4) as *const u32) as usize;
-                    let forwarded = rva >= export_rva && rva < export_rva + export_size;
-                    return (!forwarded).then_some((base + rva) as u64);
+                    let ordinal = *(at(ordinals, middle.wrapping_mul(2)) as *const u16) as usize;
+                    let rva = read_u32(at(functions, ordinal.wrapping_mul(4)));
+                    let forwarded = rva >= export_rva && rva < at(export_rva, export_size);
+                    return (!forwarded).then_some(at(base, rva) as u64);
                 }
             }
         }
@@ -70,7 +73,7 @@ unsafe fn compare_c_string(c_string: *const u8, name: &[u8]) -> core::cmp::Order
             (0, Some(_)) => return core::cmp::Ordering::Less,
             (_, None) => return core::cmp::Ordering::Greater,
             (byte, Some(wanted)) if byte != wanted => return byte.cmp(&wanted),
-            _ => index += 1,
+            _ => index = index.wrapping_add(1),
         }
     }
 }

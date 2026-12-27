@@ -1,7 +1,9 @@
 //! The shared instance, transactions, plans and commits.
 
-use crate::arch::{Architecture, JumpTarget, PatchBytes, PatchShape};
+use crate::arch::{Architecture, ContextEntryRequest, JumpTarget, PatchBytes, PatchShape};
+use crate::context::{ContextFunction, ContextHook};
 use crate::detour::{Detour, HookRecord, HookSlot};
+use crate::fallible;
 use crate::function::Function;
 use crate::memory::{Memory, MemoryRequest};
 use crate::os::{RegionState, SystemCalls};
@@ -9,7 +11,21 @@ use crate::patch::{PatchWrite, ThreadMove, ThreadSafety};
 use crate::{AddressRange, Displacement, Error, ErrorKind, Result};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::ffi::c_void;
+use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::Ordering;
+
+/// A hook handle that a transaction can install and remove: a [`Detour`] or a [`ContextHook`].
+pub trait Hook: sealed::Hook {}
+
+pub(crate) mod sealed {
+    use crate::detour::HookSlot;
+
+    /// Gives transactions the untyped state behind a hook handle, without making it part of the public interface.
+    pub trait Hook {
+        fn slot(&'static self) -> &'static HookSlot;
+    }
+}
 
 /// The state that every transaction shares: the architecture, the system-call strategy and the memory strategy.
 ///
@@ -27,12 +43,12 @@ impl Sidestep {
         architecture: &'static dyn Architecture,
         system: impl SystemCalls + Send + Sync + 'static,
         memory: impl Memory + 'static,
-    ) -> Self {
-        Sidestep {
+    ) -> Result<Self> {
+        Ok(Sidestep {
             architecture,
-            system: Box::new(system),
-            memory: Box::new(memory),
-        }
+            system: fallible::boxed(system)?,
+            memory: fallible::boxed(memory)?,
+        })
     }
 
     /// Starts an empty transaction.
@@ -63,21 +79,36 @@ enum Operation {
 struct Install {
     slot: &'static HookSlot,
     target: u64,
-    detour: u64,
-    options: InstallOptions,
+    kind: InstallKind,
+}
+
+enum InstallKind {
+    Detour { function: u64, options: InstallOptions },
+    Context(ContextHookOptions),
 }
 
 /// Options for one install, set through the builder that [`Transaction::install`] returns.
 pub struct InstallOptions {
-    patch_shape: Option<Box<dyn PatchShape>>,
+    patch_shape: Option<&'static dyn PatchShape>,
     max_jumps_followed: usize,
     allow_inner_calls: bool,
+    /// Where the commit also stores the trampoline's address, or 0.
+    original_location: usize,
 }
 
 impl InstallOptions {
+    fn new(max_jumps_followed: usize) -> Self {
+        InstallOptions {
+            patch_shape: None,
+            max_jumps_followed,
+            allow_inner_calls: false,
+            original_location: 0,
+        }
+    }
+
     /// Uses `shape` for this hook's patch instead of the architecture's default.
-    pub fn patch_shape(&mut self, shape: impl PatchShape + 'static) -> &mut Self {
-        self.patch_shape = Some(Box::new(shape));
+    pub fn patch_shape(&mut self, shape: &'static dyn PatchShape) -> &mut Self {
+        self.patch_shape = Some(shape);
         self
     }
 
@@ -95,6 +126,74 @@ impl InstallOptions {
     /// Use this only when no thread can be inside the callee during the commit.
     pub fn allow_inner_calls(&mut self) -> &mut Self {
         self.allow_inner_calls = true;
+        self
+    }
+
+    /// Also stores the address of the original code at `location`, as [`Detour::original`] would return it.
+    ///
+    /// The commit stores it with release ordering when it claims the hook, before it writes any patch,
+    /// so the detour function can call it as soon as the target is patched.
+    /// A commit that fails may leave the address there; the code it points at stays allocated and callable.
+    /// The C interface uses this for its `original` out-parameter.
+    ///
+    /// # Safety
+    ///
+    /// `location` must be null, or valid for pointer-sized atomic writes and aligned for them,
+    /// until the plan holding this install is committed or dropped.
+    /// No other code may write to it during that time.
+    pub unsafe fn also_store_original_at(&mut self, location: *mut *mut c_void) -> &mut Self {
+        self.original_location = location as usize;
+        self
+    }
+}
+
+/// Options for one context-hook install, set through the builder that [`Transaction::install_context_function`] returns.
+pub struct ContextHookOptions {
+    common: InstallOptions,
+    function: u64,
+    user_data: u64,
+    save_vector_registers: bool,
+    keep_alive: Option<Box<dyn Send + Sync>>,
+}
+
+impl ContextHookOptions {
+    /// Uses `shape` for this hook's patch instead of the architecture's default.
+    pub fn patch_shape(&mut self, shape: &'static dyn PatchShape) -> &mut Self {
+        self.common.patch_shape(shape);
+        self
+    }
+
+    /// Follows at most `count` jumps from the given target before hooking.
+    /// The default is 0, because a context hook's target is an instruction, not a function.
+    pub fn max_jumps_followed(&mut self, count: usize) -> &mut Self {
+        self.common.max_jumps_followed(count);
+        self
+    }
+
+    /// Accepts a target whose overwritten bytes contain a call that is not their last instruction;
+    /// see [`InstallOptions::allow_inner_calls`].
+    pub fn allow_inner_calls(&mut self) -> &mut Self {
+        self.common.allow_inner_calls();
+        self
+    }
+
+    /// Leaves the vector registers out of the saved state, which makes each call to the callback cheaper.
+    ///
+    /// By default the entry code saves and restores all vector state the OS enables,
+    /// because compiled code may change vector registers that the interrupted code still holds values in.
+    /// Use this only if the callback, and everything it calls, leaves every vector register unchanged.
+    pub fn without_vector_registers(&mut self) -> &mut Self {
+        self.save_vector_registers = false;
+        self
+    }
+
+    /// Keeps `value` alive for as long as the hook's code may run, which is the rest of the process's life
+    /// once the hook is committed.
+    /// If the hook is never committed, `value` is dropped with the transaction or the plan.
+    ///
+    /// Use it for whatever the user-data pointer points at, such as a boxed closure.
+    pub fn keep_alive(&mut self, value: Box<dyn Send + Sync>) -> &mut Self {
+        self.keep_alive = Some(value);
         self
     }
 }
@@ -132,27 +231,64 @@ impl<'s> Transaction<'s> {
         if target == 0 {
             return Err(Error::new(ErrorKind::InvalidArgument));
         }
-        let options = InstallOptions {
-            patch_shape: None,
-            max_jumps_followed: 16,
-            allow_inner_calls: false,
+        let kind = InstallKind::Detour {
+            function: function.to_address(),
+            options: InstallOptions::new(16),
         };
-        let install = Install {
-            slot: detour.slot(),
-            target,
-            detour: function.to_address(),
-            options,
-        };
-        self.operations.push(Operation::Install(install));
-        match self.operations.last_mut() {
-            Some(Operation::Install(install)) => Ok(&mut install.options),
-            _ => unreachable!("an install was just pushed"),
+        match self.push_install(sealed::Hook::slot(detour), target, kind)? {
+            InstallKind::Detour { options, .. } => Ok(options),
+            InstallKind::Context(_) => Err(Error::new(ErrorKind::InvalidArgument)),
         }
     }
 
-    /// Adds the removal of an installed detour.
-    pub fn remove<F: Function>(&mut self, detour: &'static Detour<F>) {
-        self.operations.push(Operation::Remove(detour.slot()));
+    /// Adds the install of `hook` on the instruction at `target`, calling `function` with `user_data` there.
+    ///
+    /// Returns the hook's options, which default to the architecture's patch shape,
+    /// following no jumps, and saving the vector registers.
+    ///
+    /// # Safety
+    ///
+    /// `target` must be the start of an instruction that the patch can overwrite while the hook is installed,
+    /// together with the instructions after it.
+    /// No code outside those instructions may jump into them.
+    /// `function` must be safe to call with the architecture's context structure and `user_data`,
+    /// from any thread that reaches `target`, for as long as the hook may run.
+    pub unsafe fn install_context_function(
+        &mut self,
+        hook: &'static ContextHook,
+        target: u64,
+        function: ContextFunction,
+        user_data: *mut c_void,
+    ) -> Result<&mut ContextHookOptions> {
+        if target == 0 {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
+        let kind = InstallKind::Context(ContextHookOptions {
+            common: InstallOptions::new(0),
+            function: function as usize as u64,
+            user_data: user_data as u64,
+            save_vector_registers: true,
+            keep_alive: None,
+        });
+        match self.push_install(sealed::Hook::slot(hook), target, kind)? {
+            InstallKind::Context(options) => Ok(options),
+            InstallKind::Detour { .. } => Err(Error::new(ErrorKind::InvalidArgument)),
+        }
+    }
+
+    /// Appends an install and returns its kind, for the caller to hand out its options.
+    /// The callers' arms for a kind other than the one they pushed never run.
+    fn push_install(&mut self, slot: &'static HookSlot, target: u64, kind: InstallKind) -> Result<&mut InstallKind> {
+        fallible::push(&mut self.operations, Operation::Install(Install { slot, target, kind }))?;
+        match self.operations.last_mut() {
+            Some(Operation::Install(install)) => Ok(&mut install.kind),
+            _ => Err(Error::new(ErrorKind::InvalidArgument)),
+        }
+    }
+
+    /// Adds the removal of an installed hook.
+    pub fn remove(&mut self, hook: &'static impl Hook) -> Result<()> {
+        fallible::push(&mut self.operations, Operation::Remove(sealed::Hook::slot(hook)))
     }
 
     /// Plans every operation and allocates everything the commit needs.
@@ -160,22 +296,16 @@ impl<'s> Transaction<'s> {
     /// Nothing that other threads can observe changes until the plan is committed.
     pub fn prepare(self) -> Result<Plan<'s>> {
         let sidestep = self.sidestep;
-        let mut planned = Vec::with_capacity(self.operations.len());
-        let mut writes = Vec::with_capacity(self.operations.len());
+        let mut planned = fallible::vec_with_capacity(self.operations.len())?;
+        let mut writes = fallible::vec_with_capacity(self.operations.len())?;
         let mut moves = Vec::new();
         for operation in self.operations {
-            match operation {
-                Operation::Install(install) => {
-                    let (step, write) = plan_install(sidestep, install, &mut moves)?;
-                    planned.push(step);
-                    writes.push(write);
-                }
-                Operation::Remove(slot) => {
-                    let (step, write) = plan_remove(slot)?;
-                    planned.push(step);
-                    writes.push(write);
-                }
-            }
+            let (step, write) = match operation {
+                Operation::Install(install) => plan_install(sidestep, install, &mut moves)?,
+                Operation::Remove(slot) => plan_remove(slot)?,
+            };
+            fallible::push(&mut planned, step)?;
+            fallible::push(&mut writes, write)?;
         }
         reject_overlapping_writes(&writes)?;
         Ok(Plan {
@@ -202,6 +332,8 @@ enum Step {
         detour: u64,
         switch: u64,
         record: Box<HookRecord>,
+        /// See [`InstallOptions::also_store_original_at`].
+        original_location: usize,
     },
     Remove {
         slot: &'static HookSlot,
@@ -264,11 +396,19 @@ impl<'s> Plan<'s> {
             }
             Err(error) => {
                 self.release_slots();
-                let still_valid = !matches!(error.kind(), ErrorKind::TargetChanged | ErrorKind::PartiallyApplied);
-                Err(CommitError {
-                    error,
-                    plan: still_valid.then_some(self),
-                })
+                match error.kind() {
+                    ErrorKind::TargetChanged => Err(CommitError { error, plan: None }),
+                    ErrorKind::PartiallyApplied => {
+                        // A patch left in place may jump into this plan's code, which may call into
+                        // what the records keep alive, such as a context hook's closure.
+                        core::mem::forget(self);
+                        Err(CommitError { error, plan: None })
+                    }
+                    _ => Err(CommitError {
+                        error,
+                        plan: Some(self),
+                    }),
+                }
             }
         }
     }
@@ -282,16 +422,23 @@ impl<'s> Plan<'s> {
                     trampoline,
                     detour,
                     switch,
+                    original_location,
                     ..
                 } => slot.transition(HookSlot::EMPTY, HookSlot::COMMITTING).inspect(|()| {
                     slot.original.store(*trampoline, Ordering::Release);
+                    if *original_location != 0 {
+                        // SAFETY: `also_store_original_at` requires the location to be valid and aligned
+                        // for atomic pointer writes until this plan is committed or dropped.
+                        let location = unsafe { AtomicPtr::from_ptr(*original_location as *mut *mut c_void) };
+                        location.store(*trampoline as *mut c_void, Ordering::Release);
+                    }
                     slot.detour.store(*detour, Ordering::Release);
                     slot.switch.store(*switch, Ordering::Release);
                 }),
                 Step::Remove { slot } => slot.transition(HookSlot::INSTALLED, HookSlot::REMOVING),
             };
             if let Err(error) = claimed {
-                Self::release(&self.steps[..index]);
+                Self::release(self.steps.get(..index).unwrap_or_default());
                 return Err(error);
             }
         }
@@ -326,16 +473,16 @@ impl<'s> Plan<'s> {
 
 /// Fails if two writes touch the same byte, for example two installs on one target in the same transaction.
 fn reject_overlapping_writes(writes: &[PatchWrite]) -> Result<()> {
-    let range = |write: &PatchWrite| AddressRange {
-        start: write.address,
-        end: write.address + write.new.len() as u64,
+    let range = |write: &PatchWrite| {
+        AddressRange::with_len(write.address, write.new.len() as u64)
+            .ok_or(Error::new(ErrorKind::InvalidArgument).at(write.address))
     };
     for (index, write) in writes.iter().enumerate() {
-        if writes[index + 1..]
-            .iter()
-            .any(|other| range(write).overlaps(&range(other)))
-        {
-            return Err(Error::new(ErrorKind::InvalidArgument).at(write.address));
+        let written = range(write)?;
+        for other in writes.iter().skip(index.saturating_add(1)) {
+            if written.overlaps(&range(other)?) {
+                return Err(Error::new(ErrorKind::InvalidArgument).at(write.address));
+            }
         }
     }
     Ok(())
@@ -346,19 +493,21 @@ const CODE_READ_LEN: usize = 64;
 
 /// Reads up to `len` bytes at `address`, stopping at the first byte that is not committed and readable.
 fn read_code(system: &dyn SystemCalls, address: u64, len: usize) -> Result<Vec<u8>> {
-    let mut code = Vec::with_capacity(len);
+    let mut code = fallible::vec_with_capacity(len)?;
     let mut next = address;
     while code.len() < len {
         let region = system.query(next)?;
-        if region.state != RegionState::Committed || !region.protection.is_readable() {
+        if region.state != RegionState::Committed || !region.protection.is_readable() || region.range.end <= next {
             break;
         }
-        let available = (region.range.end - next).min((len - code.len()) as u64) as usize;
+        let wanted = len.saturating_sub(code.len()) as u64;
+        let available = region.range.end.saturating_sub(next).min(wanted);
         for offset in 0..available {
-            // SAFETY: the byte is in a committed, readable region.
-            code.push(unsafe { core::ptr::read_volatile((next as *const u8).add(offset)) });
+            // SAFETY: the byte is in a committed, readable region; `next + offset` is below the region's end.
+            let byte = unsafe { core::ptr::read_volatile(next.wrapping_add(offset) as *const u8) };
+            fallible::push(&mut code, byte)?;
         }
-        next += available as u64;
+        next = next.saturating_add(available);
     }
     if code.is_empty() {
         return Err(Error::new(ErrorKind::InvalidArgument).at(address));
@@ -400,21 +549,32 @@ fn restrict_to_references(window: AddressRange, references: &[u64]) -> Option<Ad
 }
 
 fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMove>) -> Result<(Step, PatchWrite)> {
-    let Install {
-        slot,
-        target,
-        detour,
-        options,
-    } = install;
+    let Install { slot, target, kind } = install;
+    let (options, detour_function, context) = match kind {
+        InstallKind::Detour { function, options } => (options, function, None),
+        InstallKind::Context(context) => {
+            let ContextHookOptions {
+                common,
+                function,
+                user_data,
+                save_vector_registers,
+                keep_alive,
+            } = context;
+            let request = ContextEntryRequest {
+                target: 0,
+                function,
+                user_data,
+                save_vector_registers,
+            };
+            (common, 0, Some((request, keep_alive)))
+        }
+    };
     if slot.state.load(Ordering::Acquire) != HookSlot::EMPTY {
         return Err(Error::new(ErrorKind::HookState).at(target));
     }
     let architecture = sidestep.architecture;
     let system = sidestep.system();
-    let shape: &dyn PatchShape = options
-        .patch_shape
-        .as_deref()
-        .unwrap_or(architecture.default_patch_shape());
+    let shape: &dyn PatchShape = options.patch_shape.unwrap_or(architecture.default_patch_shape());
 
     let target = resolve_target(sidestep, target, options.max_jumps_followed)?;
     let code = read_code(system, target, CODE_READ_LEN)?;
@@ -427,20 +587,52 @@ fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMov
 
     let window = restrict_to_references(shape.destination_window(target), &analysis.references)
         .ok_or(Error::new(ErrorKind::OutOfRange).at(target).in_strategy(shape.name()))?;
-    let stub_len = architecture.stub_len();
+    let (mut entry_request, keep_alive) = context.unzip();
+    if let Some(request) = &mut entry_request {
+        request.target = target;
+    }
+    let entry_len = match &entry_request {
+        Some(request) => architecture.encode_context_entry(request, target)?.code.len(),
+        None => 0,
+    };
+    let too_large = || Error::new(ErrorKind::InvalidArgument).at(target);
+    let relocated_bound = architecture.relocated_len_bound(analysis.instruction_count);
+    let stub_area_len = architecture
+        .stub_len()
+        .checked_next_multiple_of(16)
+        .ok_or_else(too_large)?;
+    let code_len = stub_area_len
+        .checked_add(entry_len)
+        .and_then(|len| len.checked_add(relocated_bound))
+        .ok_or_else(too_large)?;
     let request = MemoryRequest {
         window,
         near: target,
-        code_len: stub_len.next_multiple_of(16) + architecture.relocated_len_bound(analysis.instruction_count),
+        code_len,
         data_len: 8,
     };
     let allocation = sidestep.memory.allocate(system, &request)?;
     let stub = allocation.code;
-    let trampoline = stub + stub_len.next_multiple_of(16) as u64;
+    // The memory strategy provided `code_len` bytes at `stub`, so these offsets stay inside it.
+    let entry = stub.wrapping_add(stub_area_len as u64);
+    let trampoline = entry.wrapping_add(entry_len as u64);
     let switch = allocation.data;
+    let entry_code = entry_request
+        .map(|request| architecture.encode_context_entry(&request, entry))
+        .transpose()?;
+    if entry_code
+        .as_ref()
+        .is_some_and(|entry_code| entry_code.code.len() != entry_len)
+    {
+        return Err(Error::new(ErrorKind::InvalidArgument).in_strategy(architecture.name()));
+    }
+    let detour = match &entry_code {
+        Some(entry_code) => entry.wrapping_add(entry_code.entry_offset as u64),
+        None => detour_function,
+    };
 
     let relocated = architecture.relocate(&code, target, analysis.len, trampoline)?;
-    if relocated.code.len() > architecture.relocated_len_bound(analysis.instruction_count) {
+    if relocated.code.len() > relocated_bound {
         return Err(Error::new(ErrorKind::Unrelocatable).at(target));
     }
     let mut stub_bytes = PatchBytes::new();
@@ -448,12 +640,16 @@ fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMov
     // SAFETY: the stub and trampoline are fresh memory from the strategy; no thread can reach them before the commit.
     unsafe {
         sidestep.memory.write_code(system, stub, stub_bytes.as_slice())?;
+        if let Some(entry_code) = &entry_code {
+            sidestep.memory.write_code(system, entry, &entry_code.code)?;
+        }
         sidestep.memory.write_code(system, trampoline, &relocated.code)?;
         // The switch is in this hook's own data memory, which nothing reads before the commit.
         core::ptr::write_volatile(switch as *mut u64, detour);
     }
 
-    let original_bytes = PatchBytes::from_slice(&code[..analysis.len])?;
+    let overwritten = code.get(..analysis.len).ok_or(Error::new(ErrorKind::TargetTooShort).at(target))?;
+    let original_bytes = PatchBytes::from_slice(overwritten)?;
     let mut patch_bytes = PatchBytes::new();
     shape.encode(target, stub, &mut patch_bytes)?;
     // Fill the rest of the last overwritten instruction with int3, so that nothing runs a fragment of it.
@@ -461,20 +657,25 @@ fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMov
         patch_bytes.extend(&[0xCC])?;
     }
 
-    moves.extend(relocated.map.iter().map(|&(from, to)| ThreadMove {
-        from: target + from as u64,
-        to: trampoline + to as u64,
-    }));
+    for &(from, to) in &relocated.map {
+        // Both offsets lie within the overwritten bytes and the trampoline, which do not wrap the address space.
+        let thread_move = ThreadMove {
+            from: target.wrapping_add(u64::from(from)),
+            to: trampoline.wrapping_add(u64::from(to)),
+        };
+        fallible::push(moves, thread_move)?;
+    }
     let patch_first_instruction_len = architecture
         .analyze(patch_bytes.as_slice(), target, 1)?
         .first_instruction_len;
-    let record = Box::new(HookRecord {
+    let record = fallible::boxed(HookRecord {
         target,
         trampoline,
         original_bytes,
         patch_bytes,
         patch_first_instruction_len,
-    });
+        keep_alive: keep_alive.flatten(),
+    })?;
     let write = PatchWrite {
         address: target,
         expected: original_bytes,
@@ -489,6 +690,7 @@ fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMov
             detour,
             switch,
             record,
+            original_location: options.original_location,
         },
         write,
     ))

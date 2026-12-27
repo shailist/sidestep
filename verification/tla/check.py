@@ -13,6 +13,7 @@ MODELS = {
     "Gate": ["Gate", "GateException", "GateBroken"],
     "SuspendAndRelocate": ["SuspendAndRelocate", "SuspendAndRelocateBroken"],
     "HookSlot": ["HookSlot"],
+    "GateHandler": ["GateHandler", "GateHandlerBroken"],
 }
 
 

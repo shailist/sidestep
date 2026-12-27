@@ -1,5 +1,6 @@
 //! The memory strategy, which provides memory for stubs, trampolines and switches, and its built-in `NearPool`.
 
+use crate::fallible;
 use crate::near::find_free_block;
 use crate::os::{Protection, SystemCalls};
 use crate::{AddressRange, Error, ErrorKind, Result};
@@ -72,8 +73,8 @@ impl Block {
         if !request.window.contains_range(&self.range) {
             return None;
         }
-        let code = align_up(self.next_code, 16);
-        let data = align_up(self.next_data, 8);
+        let code = align_up(self.next_code, 16)?;
+        let data = align_up(self.next_data, 8)?;
         let code_end = code.checked_add(request.code_len as u64)?;
         let data_end = data.checked_add(request.data_len as u64)?;
         if code_end > self.code_end || data_end > self.range.end {
@@ -110,9 +111,10 @@ impl Memory for NearPool {
     fn allocate(&self, system: &dyn SystemCalls, request: &MemoryRequest) -> Result<Allocation> {
         let granularity = system.allocation_granularity();
         let page = system.page_size();
-        let too_large = request.code_len as u64 > granularity - page || request.data_len as u64 > page;
-        if too_large {
-            return Err(Error::new(ErrorKind::InvalidArgument).in_strategy(Self::NAME));
+        let invalid = || Error::new(ErrorKind::InvalidArgument).in_strategy(Self::NAME);
+        let code_capacity = granularity.checked_sub(page).ok_or_else(invalid)?;
+        if request.code_len as u64 > code_capacity || request.data_len as u64 > page {
+            return Err(invalid());
         }
 
         let mut blocks = self.blocks.lock();
@@ -125,29 +127,28 @@ impl Memory for NearPool {
         system
             .allocate(base, granularity, Protection::ReadWrite)
             .map_err(|error| error.in_strategy(Self::NAME))?;
-        let code_end = base + granularity - page;
-        let code = AddressRange {
-            start: base,
-            end: code_end,
-        };
-        if let Err(error) = system.protect(code, Protection::ReadExecute) {
-            let _ = system.free(base);
-            return Err(error.in_strategy(Self::NAME));
-        }
-        let mut block = Block {
-            range: AddressRange {
+        let result = (|| {
+            let range = AddressRange::with_len(base, granularity).ok_or_else(invalid)?;
+            let code_end = base.checked_add(code_capacity).ok_or_else(invalid)?;
+            let code = AddressRange {
                 start: base,
-                end: base + granularity,
-            },
-            code_end,
-            next_code: base,
-            next_data: code_end,
-        };
-        let allocation = block
-            .take(request)
-            .ok_or(Error::new(ErrorKind::NoMemory).in_strategy(Self::NAME))?;
-        blocks.push(block);
-        Ok(allocation)
+                end: code_end,
+            };
+            system.protect(code, Protection::ReadExecute)?;
+            let mut block = Block {
+                range,
+                code_end,
+                next_code: base,
+                next_data: code_end,
+            };
+            let allocation = block.take(request).ok_or(Error::new(ErrorKind::NoMemory))?;
+            fallible::push(&mut blocks, block)?;
+            Ok(allocation)
+        })();
+        if result.is_err() {
+            let _ = system.free(base);
+        }
+        result.map_err(|error: Error| error.in_strategy(Self::NAME))
     }
 
     unsafe fn write_code(&self, system: &dyn SystemCalls, address: u64, bytes: &[u8]) -> Result<()> {
@@ -173,6 +174,6 @@ impl Memory for NearPool {
     }
 }
 
-fn align_up(value: u64, alignment: u64) -> u64 {
-    value.div_ceil(alignment) * alignment
+fn align_up(value: u64, alignment: u64) -> Option<u64> {
+    value.checked_next_multiple_of(alignment)
 }

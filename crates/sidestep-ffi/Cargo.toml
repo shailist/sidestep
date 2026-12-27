@@ -1,6 +1,6 @@
 [package]
 name = "sidestep-ffi"
-description = "C ABI and static library for the sidestep hooking library."
+description = "The C interface of the sidestep hooking library."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,3 +12,6 @@ sidestep.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+cbindgen = { version = "0.29", default-features = false }

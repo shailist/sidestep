@@ -1,0 +1,22 @@
+[package]
+name = "sidestep-c"
+description = "The static library that C and C++ programs link to use sidestep."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+# A no_std static library builds only with panic = "abort", which tests do not use.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+sidestep.workspace = true
+sidestep-ffi.workspace = true
+
+[lints]
+workspace = true

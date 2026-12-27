@@ -1,0 +1,197 @@
+//! Option structures.
+//!
+//! Each starts with its own size, which the caller sets to `sizeof` the structure, so later versions can add fields.
+//! A null pointer, or a structure whose other fields are zero, means the defaults.
+//! A field whose zero is also a meaningful value counts only when its bit is set in `flags`.
+
+use core::ffi::c_void;
+use sidestep::{Error, ErrorKind, Result};
+
+/// Options for `sidestep_instance_create`. There are none yet.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct sidestep_instance_options {
+    /// `sizeof(sidestep_instance_options)`.
+    pub size: u32,
+}
+
+/// A built-in patch shape: `SIDESTEP_PATCH_SHAPE_DEFAULT` or `SIDESTEP_PATCH_SHAPE_REL32`.
+pub type sidestep_patch_shape = u32;
+/// The architecture's default shape.
+pub const SIDESTEP_PATCH_SHAPE_DEFAULT: sidestep_patch_shape = 0;
+/// A 5-byte `jmp rel32` to a stub within 2 GB of the target.
+pub const SIDESTEP_PATCH_SHAPE_REL32: sidestep_patch_shape = 1;
+
+/// Accept a target whose overwritten bytes contain a call that is not their last instruction.
+/// Use it only when no thread can be inside the callee during the commit.
+pub const SIDESTEP_INSTALL_ALLOW_INNER_CALLS: u32 = 1;
+/// Use `max_jumps_followed` instead of the default.
+pub const SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED: u32 = 2;
+/// Context hooks only: leave the vector registers out of the saved state.
+/// Use it only if the callback, and everything it calls, leaves every vector register unchanged.
+pub const SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS: u32 = 4;
+
+/// Options for `sidestep_install_detour`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct sidestep_install_options {
+    /// `sizeof(sidestep_install_options)`.
+    pub size: u32,
+    /// `SIDESTEP_INSTALL_ALLOW_INNER_CALLS` and `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`.
+    pub flags: u32,
+    /// The shape of the patch.
+    pub patch_shape: sidestep_patch_shape,
+    /// How many jumps to follow from the given target before hooking; 0 hooks the given address itself.
+    /// Counts only with `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`; the default is 16.
+    pub max_jumps_followed: u32,
+}
+
+/// Options for `sidestep_install_context_hook`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct sidestep_context_hook_options {
+    /// `sizeof(sidestep_context_hook_options)`.
+    pub size: u32,
+    /// `SIDESTEP_INSTALL_ALLOW_INNER_CALLS`, `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`
+    /// and `SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS`.
+    pub flags: u32,
+    /// The shape of the patch.
+    pub patch_shape: sidestep_patch_shape,
+    /// How many jumps to follow from the given target before hooking.
+    /// Counts only with `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`; the default is 0,
+    /// because a context hook's target is an instruction, not a function.
+    pub max_jumps_followed: u32,
+    /// Called with the user data exactly once if the hook is never committed,
+    /// including when the install call itself fails; never called once the hook is committed.
+    /// May be null.
+    pub destroy_user_data: Option<unsafe extern "C" fn(user_data: *mut c_void)>,
+}
+
+/// A thread-safety protocol: one of the `SIDESTEP_PROTOCOL_` values.
+pub type sidestep_protocol = u32;
+/// Suspend other threads, move any thread inside the overwritten bytes to its copy in the trampoline,
+/// write, and resume. Works on every target; the default.
+pub const SIDESTEP_PROTOCOL_SUSPEND_AND_RELOCATE: sidestep_protocol = 0;
+/// Make threads that reach a target spin on a 2-byte gate while the patch is written.
+/// Suspends nothing; each target's first instruction must be at least 2 bytes long.
+pub const SIDESTEP_PROTOCOL_SPIN_GATE: sidestep_protocol = 1;
+/// Make threads that reach a target fault on `hlt` and redirect them in a vectored exception handler.
+/// Suspends nothing; the handler is registered on first use and never removed.
+pub const SIDESTEP_PROTOCOL_EXCEPTION_GATE: sidestep_protocol = 2;
+/// Write the patches with no coordination. Safe only when no other thread can run the targets.
+pub const SIDESTEP_PROTOCOL_PLAIN_WRITE: sidestep_protocol = 3;
+
+/// Which threads `SIDESTEP_PROTOCOL_SUSPEND_AND_RELOCATE` suspends: one of the `SIDESTEP_THREADS_` values.
+pub type sidestep_thread_selection = u32;
+/// Every thread except the calling one; the default.
+pub const SIDESTEP_THREADS_ALL: sidestep_thread_selection = 0;
+/// Only the threads in `thread_ids`. The caller guarantees no other thread runs the targets during the commit.
+pub const SIDESTEP_THREADS_ONLY: sidestep_thread_selection = 1;
+/// Every thread except the calling one and those in `thread_ids`.
+/// The caller guarantees the ignored threads do not run the targets during the commit.
+pub const SIDESTEP_THREADS_IGNORING: sidestep_thread_selection = 2;
+
+/// Options for `sidestep_commit`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct sidestep_commit_options {
+    /// `sizeof(sidestep_commit_options)`.
+    pub size: u32,
+    /// The thread-safety protocol.
+    pub protocol: sidestep_protocol,
+    /// The gate protocols only: how long to wait for threads to leave the overwritten bytes,
+    /// in milliseconds; 0 means the default, 1 second.
+    pub timeout_milliseconds: u32,
+    /// `SIDESTEP_PROTOCOL_SUSPEND_AND_RELOCATE` only: which threads to suspend.
+    pub thread_selection: sidestep_thread_selection,
+    /// The thread IDs for `SIDESTEP_THREADS_ONLY` and `SIDESTEP_THREADS_IGNORING`; may be null if the count is 0.
+    pub thread_ids: *const u32,
+    /// How many IDs `thread_ids` holds.
+    pub thread_id_count: usize,
+}
+
+impl Default for sidestep_commit_options {
+    fn default() -> Self {
+        sidestep_commit_options {
+            size: 0,
+            protocol: SIDESTEP_PROTOCOL_SUSPEND_AND_RELOCATE,
+            timeout_milliseconds: 0,
+            thread_selection: SIDESTEP_THREADS_ALL,
+            thread_ids: core::ptr::null(),
+            thread_id_count: 0,
+        }
+    }
+}
+
+/// Option structures that may be read from C: every field is an integer, a raw pointer or a nullable function pointer,
+/// so any bit pattern C leaves in them is a valid value.
+///
+/// # Safety
+///
+/// Implementors must be `#[repr(C)]`, start with a `u32` size, and accept any bit pattern in every field.
+pub(crate) unsafe trait Options: Copy + Default {}
+
+// SAFETY: each is `#[repr(C)]`, starts with `size: u32`, and holds only integers, raw pointers
+// and nullable function pointers.
+unsafe impl Options for sidestep_instance_options {}
+// SAFETY: as above.
+unsafe impl Options for sidestep_install_options {}
+// SAFETY: as above.
+unsafe impl Options for sidestep_context_hook_options {}
+// SAFETY: as above.
+unsafe impl Options for sidestep_commit_options {}
+
+/// Reads an option structure: the defaults for null, otherwise the fields that fit in its `size`, on top of the defaults.
+///
+/// Fails with `InvalidArgument` if `size` is larger than this version's structure, whose extra fields it would ignore.
+///
+/// # Safety
+///
+/// `options` must be null or point to at least `size` readable bytes, where `size` is its first field.
+pub(crate) unsafe fn read<T: Options>(options: *const T) -> Result<T> {
+    let mut value = T::default();
+    if options.is_null() {
+        return Ok(value);
+    }
+    // SAFETY: the caller guarantees the structure, which starts with its `u32` size, is readable.
+    let size = unsafe { options.cast::<u32>().read_unaligned() } as usize;
+    if size > size_of::<T>() {
+        return Err(Error::new(ErrorKind::InvalidArgument));
+    }
+    // SAFETY: the caller guarantees `size` readable bytes, and `size` fits in `value`.
+    // `Options` guarantees that any bytes in any field form a valid value.
+    unsafe { core::ptr::copy_nonoverlapping(options.cast::<u8>(), (&raw mut value).cast::<u8>(), size) };
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_and_short_structures_read_as_the_defaults() {
+        // SAFETY: null is allowed.
+        let options = unsafe { read::<sidestep_install_options>(core::ptr::null()) }.unwrap();
+        assert_eq!((options.flags, options.max_jumps_followed), (0, 0));
+
+        // A caller built against an older, shorter structure: only `size` and `flags` count.
+        let given = sidestep_install_options {
+            size: 8,
+            flags: SIDESTEP_INSTALL_ALLOW_INNER_CALLS,
+            patch_shape: 99,
+            max_jumps_followed: 99,
+        };
+        // SAFETY: the structure is readable for its full size.
+        let options = unsafe { read(&given) }.unwrap();
+        assert_eq!(options.flags, SIDESTEP_INSTALL_ALLOW_INNER_CALLS);
+        assert_eq!((options.patch_shape, options.max_jumps_followed), (0, 0));
+    }
+
+    #[test]
+    fn a_larger_structure_is_rejected() {
+        let given = sidestep_instance_options { size: 8 };
+        // SAFETY: `read` checks the size before reading past the first field.
+        let result = unsafe { read(&given) };
+        assert_eq!(result.err().map(|error| error.kind()), Some(ErrorKind::InvalidArgument));
+    }
+}

@@ -1,7 +1,7 @@
 # sidestep: Design
 
-Status: draft for review, 2026-12-26.
-Nothing in this document is implemented yet.
+Status: in progress, 2026-12-27.
+The README lists what is implemented so far.
 
 This document is for whoever builds, reviews or extends sidestep.
 It assumes you know x64 machine code, Windows processes and threads, and what a function hook is.
@@ -119,24 +119,41 @@ Some libraries swap the return address in their stubs to track hooks in use; sid
 ```
 target:      jmp stub
 stub:        jmp [rip + switch]      ; switch = context_entry, or trampoline while paused
+fail:        __fastfail(FAST_FAIL_INVALID_ARG)
 context_entry:
-             save rflags, rax..r15, original rsp and rip into a Context on the stack
-             save xmm0..xmm15 and AVX state, if the hook asked for them
-             align the stack, reserve shadow space, call callback(&mut Context)
-             restore everything from the Context, including any changes the callback made
-             jmp trampoline
+             save rax..r15, rflags, the original rsp, and the target as rip into a Context on the stack
+             align the stack to 64 bytes and save the vector state below the Context with xsave
+             reserve shadow space, clear the direction flag, call callback(&mut Context, user_data)
+             if the callback changed rsp or rip: jump to fail
+             restore the vector state, then rflags and rax..r15 from the Context, with the callback's changes
+             fall through to the trampoline
 trampoline:  <overwritten instructions, relocated>
              jmp target + patch length
 ```
 
-The context entry pushes below the interrupted code's stack pointer, which is safe on Windows x64 because it has no red zone.
-A callback may change registers in the Context, and those changes take effect when execution continues.
+The context entry writes below the interrupted code's stack pointer, which is safe on Windows x64 because it has no red zone.
+A callback may change the general registers, the flags and the saved vector registers,
+and those changes take effect when the interrupted code continues.
+It may not change `rsp` or `rip` (Q29).
+Continuing at another address with every register restored needs that address in memory.
+The only memory private to the thread is the stack below `rsp`, and a special user-mode APC, which can arrive at any instruction, can overwrite it.
+A `ret` avoids that race but fails in processes that enforce CET shadow stacks.
+Fixed continuations, such as skipping the overwritten instructions, could be added later without either problem.
+
+The entry saves every vector state component the OS enables, except the AMX tiles (Q30).
+Under the x64 ABI, compiled code may change `xmm0` to `xmm5`, the upper halves of the `ymm` and `zmm` registers, and the AVX-512 registers,
+and the interrupted code may hold live values in any of them.
+Compiled code does not use the AMX tiles, whose data alone would take 8 KB of stack on every call.
+A hook can opt out of saving vector state when its callback provably leaves it alone.
+The vector state takes up to a few kilobytes,
+so the entry touches the stack at most 2 KB apart while reserving it, which never skips the stack's guard page.
 
 ## Strategies
 
 Each decision with side effects is a trait.
 The library ships built-in implementations, and callers can write their own.
 Rust callers pass trait objects; C and C++ callers pass a built-in by identifier, or their own implementation as a table of function pointers with a user-data pointer.
+For now, the C interface offers only the built-ins (Q34).
 Dispatch is dynamic, but it happens only while preparing and committing, never on the per-call path.
 
 The patch shape and the memory strategy are chosen per hook.
@@ -167,8 +184,8 @@ Removal uses the same protocols in reverse.
 | `SpinGate` | Atomically writes a 2-byte jump to itself (`EB FE`) at the target, so arriving threads loop there. Waits until it has seen every thread outside the rest of the overwritten bytes, writes those bytes, then atomically replaces the gate with the start of the patch. | Suspends nothing and raises no exceptions. Needs a first instruction of at least 2 bytes, whose first 2 bytes lie in one cache line. Gives up after a timeout (1 second by default) and removes the gates. |
 | `ExceptionGate` | The same steps as `SpinGate`, with a 1-byte `hlt` as the gate; a vectored exception handler sends threads that hit it to the trampoline. | Works on 1-byte first instructions, and gated threads do not spin. Needs a process-wide exception handler and a lock-free table of gates. Anti-cheat products may watch exceptions. |
 
-The models in `verification/tla` check the three coordinated protocols, and list what they assume.
-Two findings shaped the code, one from writing the models and one from the stress tests:
+The models in `verification/tla` check the three coordinated protocols and the exception handler, and list what they assume.
+These findings shaped the code:
 
 - `SuspendAndRelocate` assumes no thread is created between its last enumeration pass and the end of the write.
   One more pass after writing narrows that gap: it moves any new thread it finds inside the overwritten bytes.
@@ -177,6 +194,15 @@ Two findings shaped the code, one from writing the models and one from the stres
   so if it decodes after the replacement, it reports an access violation with data address `0xFFFFFFFFFFFFFFFF` instead of a privileged instruction.
   For either report at a current or former gate address whose byte is no longer `hlt`, the handler re-runs the instruction now there.
   Before the handler recognised the access-violation form, the stress tests crashed this way.
+- The same race can span two commits: the next commit can gate the address again before the handler runs,
+  so the handler sees an access violation at an active gate.
+  It therefore redirects any fault at an active gate whose byte is `hlt`, whichever form the kernel reported.
+  In about 1 run in 26, the stress tests crashed this way, and `GateHandler.tla` finds the crash in the earlier handler.
+- Every protocol but `PlainWrite` reads other threads' registers during the commit, and the read waits until the thread runs.
+  A thread that is ready but preempted answers only when it next gets a processor.
+  On a 20-processor machine, reading one busy thread's registers took 11 µs on average with 10 busy threads,
+  and 3 ms on average, up to 29 ms, with 40.
+  Commits therefore slow down sharply once busy threads outnumber processors, and the timeouts have to allow for it.
 
 ### Memory
 
@@ -194,6 +220,9 @@ The reclamation strategy decides when a removed hook's stub and trampoline can b
 
 Whether the caller's own detour is still running is the caller's concern.
 sidestep offers an opt-in guard that the detour holds while it runs, and a bounded wait on the number of guards held.
+
+A commit that fails with `PartiallyApplied` leaks its plan, with everything the plan keeps alive, such as a context hook's closure:
+a patch left in place may still jump into the plan's code.
 
 ### System Calls
 
@@ -230,7 +259,14 @@ Two separate copies of the library in one process do not share the lock.
 ## Relocating Instructions on x64
 
 The relocator copies the instructions the patch overwrites into the trampoline and rewrites any whose meaning depends on their address.
-It decodes and encodes with iced-x86.
+It decodes and encodes with iced-x86 for now.
+iced-x86 does not fit the rule that sidestep never panics (Q32):
+a static library built with it had about 230 calls that can reach the panic handler,
+most of them in iced-x86's decoder tables and encoder.
+sidestep will replace it with its own decoder and encoder (Q36).
+A generator reads the instruction table that iced-x86 publishes under the MIT licence and emits static tables,
+and a decoder and encoder written by hand read them without panicking.
+iced-x86 stays only as an oracle in the tests.
 
 | Original instruction | Rewritten as |
 |---|---|
@@ -250,17 +286,25 @@ It says what failed, at which address, with which instruction bytes, and in whic
 In C, functions return a status code, and an optional out-parameter structure carries the same details; there is no thread-local "last error".
 The C++ wrapper returns `sidestep::result<T>`, a small type modelled on `std::expected`, marked `[[nodiscard]]`, and never throws.
 
+sidestep's own code never panics (Q32).
+It handles every failure or returns it as an error, including a failed allocation, which returns `NoMemory` (Q37).
+The library crates deny the Clippy lints that catch the usual causes of a panic, such as `unwrap`, slice indexing and unchecked arithmetic (Q38).
+Where a call could only panic on bad input, it returns an `Option` instead.
+`Detour::original` returns `None` until the hook is first committed,
+and `Context::xmm` returns `None` for a register number of 16 or more.
+
 ## Runtime
 
-All core crates are `no_std` and use only `core` and `alloc`.
+All library crates are `no_std` and use only `core` and `alloc`.
 They call Windows only through the system-call strategy, never through `std` or kernel32.
-The static library for C and C++ comes from the `ffi` crate.
-That crate supplies a global allocator over a private heap, and a panic handler that never unwinds across the C ABI.
+The static library for C and C++ comes from the `sidestep-c` crate.
+It adds two things to the C interface: a global allocator over a private heap (`PrivateHeap`), and a panic handler.
+That handler is a last resort that should never run: it ends the process with `__fastfail`, so nothing unwinds across the C ABI.
 Rust callers who use the crates directly keep their own allocator and panic settings.
 
 ## Interfaces
 
-These sketches show shape only; names will change during implementation.
+These examples show the shape of each interface; `ShortJumpToPadding` does not exist yet.
 
 Rust:
 
@@ -268,14 +312,17 @@ Rust:
 static CREATE_FILE: Detour<CreateFileWFn> = Detour::new();
 
 unsafe extern "system" fn my_create_file(name: PCWSTR, access: u32, /* ... */) -> HANDLE {
-    CREATE_FILE.original()(name, access, /* ... */)
+    let Some(original) = CREATE_FILE.original() else { return INVALID_HANDLE_VALUE };
+    original(name, access, /* ... */)
 }
 
-let mut tx = Transaction::new();
+let hooks = sidestep::new(NtdllExports::resolve()?, NearPool::new())?;
+let mut tx = hooks.transaction();
 tx.install(&CREATE_FILE, create_file_w, my_create_file)?
     .patch_shape(ShortJumpToPadding::search());
-tx.install_context_hook(tap_site, |ctx: &mut Context| {
-    let text = ctx.reg(Reg::Rbx) as *const u8;
+static TAP: ContextHook = ContextHook::new();
+tx.install_context_hook(&TAP, tap_site, |ctx: &mut Context| {
+    let text = ctx.rbx as *const u8;
 })?;
 let plan = tx.prepare()?;             // nothing visible has changed yet
 plan.commit(&SuspendAndRelocate::all_threads())?;
@@ -286,13 +333,16 @@ CREATE_FILE.pause()?;                 // one atomic write in the stub
 C:
 
 ```c
-sidestep_detour *detour;
-void *original;
-sidestep_transaction *tx = sidestep_transaction_create();
-sidestep_status status = sidestep_install_detour(tx, target, my_function, &original, NULL, &detour);
-sidestep_plan *plan;
-status = sidestep_prepare(tx, &plan, &error_details);
-status = sidestep_commit(plan, sidestep_thread_safety_spin_gate(), &error_details);
+static sidestep_detour g_create_file;           /* zero-initialised: not installed */
+static HANDLE (WINAPI *g_original)(LPCWSTR, DWORD, /* ... */);
+
+sidestep_instance_create(NULL, &instance, &error);
+sidestep_transaction_create(instance, &tx, &error);
+sidestep_install_detour(tx, &g_create_file, (void *)CreateFileW, (void *)my_create_file,
+                        (void **)&g_original, NULL, &error);
+if (sidestep_prepare(&tx, &plan, &error) != SIDESTEP_OK) { /* error says what failed and where */ }
+sidestep_commit_options options = {.size = sizeof options, .protocol = SIDESTEP_PROTOCOL_SPIN_GATE};
+sidestep_commit(&plan, &options, &error);       /* on failure, plan stays set if it can be retried */
 ```
 
 C++:
@@ -304,9 +354,10 @@ HANDLE WINAPI my_create_file(LPCWSTR name, DWORD access, /* ... */) {
     return g_create_file.original()(name, access, /* ... */);
 }
 
-sidestep::transaction tx;
-tx.install(g_create_file, &CreateFileW, &my_create_file);
-auto plan = tx.prepare();
+auto hooks = sidestep::instance::create();
+auto tx = hooks->transaction();
+tx->install(g_create_file, &CreateFileW, &my_create_file);
+auto plan = tx->prepare();
 if (!plan) { /* plan.error() says what failed and where */ }
 plan->commit(sidestep::spin_gate{});
 ```
@@ -322,8 +373,10 @@ It moves to C++20 only if C++20 turns out to give a clear advantage, such as con
 | `sidestep-x64` | Decoding, relocation, and stub and patch generation for x64. | core, iced-x86 |
 | `sidestep-windows` | Memory, threads, system calls and the thread-safety protocols. | core |
 | `sidestep` | The public Rust crate: wires in the defaults for the current target. | all three above |
-| `sidestep-ffi` | The C ABI, the static library, the global allocator and the panic handler; generates the C header with cbindgen. | sidestep |
-| `cpp/` | The header-only C++17 wrapper. | the generated C header |
+| `sidestep-ffi` | The C interface: the `extern "C"` functions and the types of the C header, which cbindgen generates as `include/sidestep.h`. | sidestep |
+| `sidestep-c` | The static library that C and C++ programs link, `sidestep_c.lib`: the C interface, the global allocator and the panic handler. | sidestep, sidestep-ffi |
+| `sidestep-c-tests` | Tests of the C interface and the C++ wrapper, written in C and C++ and run by `cargo test`. | sidestep-ffi |
+| `include/` | The C header, and `sidestep.hpp`, the header-only C++17 wrapper. | |
 
 ARM64 and 32-bit x86 will arrive as `sidestep-arm64` and `sidestep-x86`, next to `sidestep-x64`, with no change to the core.
 
@@ -348,6 +401,10 @@ Testing covers what proofs cannot:
 - A corpus of real prologues (ntdll, kernel32, vcruntime, and large third-party programs) run through the planner.
 - In-process stress tests that install, pause, resume and remove hooks while other threads call the targets in tight loops.
 - Builds of the C++ wrapper with the v142 and v143 toolsets.
+- A link-map check that the static library has no path to the panic handler.
+  It links the library into a test program with `/OPT:REF /MAP`, which drops unreachable code,
+  and fails if the map still contains `rust_begin_unwind`.
+  The check has to read the map because MSVC reports unresolved symbols even in code that `/OPT:REF` later drops.
 
 ## Open Questions
 
@@ -356,6 +413,11 @@ Testing covers what proofs cannot:
 2. **Function-bounds check.** Should the `.pdata` check for branches into overwritten bytes be on by default?
    It refuses more targets, but it catches a class of corruption that otherwise goes unnoticed.
 3. **Workspace details.** Rust edition (2024) and the minimum supported Rust version.
+4. **Faults a target raises itself.** Suppose the first instruction at a former gate's address raises a general-protection or privileged-instruction fault of its own,
+   which the program expects to handle.
+   The exception gate's handler re-runs that instruction instead of passing the fault on,
+   so the thread loops until the table reuses the gate's entry.
+   Retiring entries after a time limit would end the loop, but would turn a very late fault into a crash.
 
 ## Decision Log
 
@@ -365,7 +427,7 @@ Testing covers what proofs cannot:
 | Q2 | Strategies are trait objects, chosen at run time; C and C++ pass built-in identifiers or function-pointer tables. |
 | Q3 | The core is `no_std` + `alloc`. Critical paths do not allocate or call APIs, as far as safety allows. |
 | Q4 | Licence: MIT OR Apache-2.0. |
-| Q5 | x64 decoding and encoding: iced-x86. |
+| Q5 | x64 decoding and encoding: iced-x86. Superseded by Q36. |
 | Q6 | System calls default to ntdll exports resolved by sidestep itself; indirect system calls are a built-in option; no direct system calls. |
 | Q7 | The C++ wrapper targets C++17, moving to C++20 only for a clear advantage. |
 | Q8 | Hosting: GitHub. |
@@ -378,7 +440,7 @@ Testing covers what proofs cannot:
 | Q15 | Context hooks are in the first version. |
 | Q16 | The C++ wrapper reports errors through a result type, never exceptions. |
 | Q17 | Detours call the original through a typed handle in Rust and C++, and an out-pointer in C. |
-| Q18 | Context hooks always save general-purpose registers and flags, and vector registers only on request. |
+| Q18 | Context hooks always save general-purpose registers and flags, and vector registers only on request. Superseded by Q30. |
 | Q19 | The relocator is tested differentially in an emulator, on real prologues, and under stress. |
 | Q20 | This document comes before any code. |
 | Q21 | Targeted formal verification from the start: Kani, TLA+, loom and Miri. |
@@ -387,4 +449,18 @@ Testing covers what proofs cannot:
 | Q24 | The exception gate's handler is registered on first use and never unregistered. The registered pointer is a stub in never-freed memory: while the library is loaded it forwards to the real handler, and at unload it is switched to return `EXCEPTION_CONTINUE_SEARCH`. The real handler redirects threads at active gates, and re-runs a late fault at a former gate whose byte is no longer `hlt`. |
 | Q25 | A `call` inside the overwritten bytes, other than the last instruction, makes the plan fail unless the hook opts in: a thread inside the callee would return into the middle of the patch. |
 | Q26 | The exception gate writes `hlt` (`F4`), which debuggers do not stop on by default. |
+| Q28 | A context hook's callback is a C function pointer with a user-data pointer, both built into the hook's entry code. Rust also accepts a closure, which is kept for the life of the process once committed. |
+| Q29 | The callback may change the general registers, the flags and the saved vector registers. It may not change `rsp` or `rip`; the entry code ends the process with `__fastfail` if it did. |
+| Q30 | Context hooks save all vector state by default (every component the OS enables, except the AMX tiles), and a hook can opt out. Compiled code may change vector registers that the interrupted code still uses. |
+| Q31 | The context is a public `#[repr(C)]` structure with named registers, shared with the C interface. |
+| Q32 | sidestep never panics: it handles every failure, reports it, or returns it as an error. The C interface's crates are `no_std`. |
+| Q33 | C hook handles are opaque 64-byte structures that the caller owns. Zero means "not installed", so a zero-initialised static needs no create call. |
+| Q34 | The C interface offers the built-in strategies only, for now. |
+| Q35 | C option structures start with their own size, so they can grow; a null pointer means the defaults. |
+| Q36 | sidestep replaces iced-x86 with its own x64 decoder and encoder, generated from iced-x86's instruction table, in the step after the C interface. Until then the panic handler ends the process with `__fastfail`. |
+| Q37 | Every allocation can fail, and a failed one returns `NoMemory`. |
+| Q38 | Library code denies the Clippy lints `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented`, `indexing_slicing` and `arithmetic_side_effects`. |
+| Q39 | In C option structures, zero means the default. A field whose zero is also a meaningful value, such as `max_jumps_followed`, counts only when its bit is set in `flags`. |
+| Q40 | `sidestep_commit` with null or zeroed options uses suspend and relocate on every thread. |
+| Q41 | `sidestep_prepare` and `sidestep_commit` take the address of the caller's pointer and set it to null when they free the object, so the variable always says whether the caller still owns it. |
 | Open question | Reading a running thread's registers with `NtGetContextThread` gives consistent instruction starts: 20,000 reads of a thread in a three-instruction loop all landed on one of its three instructions (Windows 11 build 26300). `SpinGate` and `ExceptionGate` depend on this. |

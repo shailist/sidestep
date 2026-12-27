@@ -5,7 +5,8 @@ use core::arch::asm;
 use core::time::Duration;
 use sidestep_core::os::{Protection, SystemCalls, ThreadHandle};
 use sidestep_core::patch::{PatchWrite, ThreadMove, ThreadSafety, verify_expected};
-use sidestep_core::{AddressRange, Error, ErrorKind, Result};
+use sidestep_core::arch::PatchBytes;
+use sidestep_core::{AddressRange, Error, ErrorKind, Result, fallible};
 
 /// How long a gate waits by default for threads to leave the overwritten bytes.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -37,6 +38,9 @@ pub unsafe fn gated_write(
     timeout: Duration,
     events: &dyn GateEvents,
 ) -> Result<()> {
+    if !matches!(gate.len(), 1 | 2) {
+        return Err(Error::new(ErrorKind::InvalidArgument));
+    }
     for write in writes {
         if write.first_instruction_len < gate.len() || write.new.len() < gate.len() {
             return Err(Error::new(ErrorKind::Unsupported).at(write.address));
@@ -46,13 +50,14 @@ pub unsafe fn gated_write(
             return Err(Error::new(ErrorKind::Unsupported).at(write.address));
         }
     }
-    let mut old_protections: Vec<Protection> = Vec::with_capacity(writes.len());
+    let mut old_protections: Vec<Protection> = fallible::vec_with_capacity(writes.len())?;
     verify_expected(system, writes)?;
     events.before_gating(system, writes)?;
 
     for write in writes {
         match system.protect(range(write), Protection::ReadWriteExecute) {
-            Ok(old) => old_protections.push(old),
+            // Within the capacity reserved above, so this does not allocate.
+            Ok(old) => fallible::push(&mut old_protections, old)?,
             Err(error) => {
                 restore_protections(system, writes, &old_protections);
                 events.finished(writes);
@@ -69,7 +74,7 @@ pub unsafe fn gated_write(
     if let Err(error) = wait_until_clear(system, writes, timeout) {
         for write in writes {
             // SAFETY: puts back the bytes the gate replaced; nothing else has been written.
-            unsafe { store_atomically(write.address, &write.expected.as_slice()[..gate.len()]) };
+            unsafe { store_atomically(write.address, prefix(&write.expected, gate.len())) };
         }
         finish(system, writes, &old_protections);
         events.finished(writes);
@@ -79,22 +84,28 @@ pub unsafe fn gated_write(
     for write in writes {
         for (offset, &byte) in write.new.as_slice().iter().enumerate().skip(gate.len()) {
             // SAFETY: no thread is inside these bytes or can reach them past the gate.
-            unsafe { core::ptr::write_volatile((write.address + offset as u64) as *mut u8, byte) };
+            unsafe { core::ptr::write_volatile(write.address.wrapping_add(offset as u64) as *mut u8, byte) };
         }
     }
     for write in writes {
         // SAFETY: the rest of the patch is in place, so the patch becomes whole in this one write.
-        unsafe { store_atomically(write.address, &write.new.as_slice()[..gate.len()]) };
+        unsafe { store_atomically(write.address, prefix(&write.new, gate.len())) };
     }
     finish(system, writes, &old_protections);
     events.finished(writes);
     Ok(())
 }
 
+/// The first `len` bytes of `bytes`; the checks before gating ensure every patch has at least the gate's length.
+fn prefix(bytes: &PatchBytes, len: usize) -> &[u8] {
+    bytes.as_slice().get(..len).unwrap_or_default()
+}
+
+/// The bytes a write covers; `verify_expected` has checked that they do not wrap the address space.
 fn range(write: &PatchWrite) -> AddressRange {
     AddressRange {
         start: write.address,
-        end: write.address + write.new.len() as u64,
+        end: write.address.wrapping_add(write.new.len() as u64),
     }
 }
 
@@ -129,7 +140,8 @@ unsafe fn store_atomically(address: u64, bytes: &[u8]) {
                 asm!("mov word ptr [{}], {:x}", in(reg) address, in(reg) value, options(nostack, preserves_flags))
             };
         }
-        _ => unreachable!("gates are 1 or 2 bytes"),
+        // `gated_write` accepts only 1- and 2-byte gates.
+        _ => {}
     }
 }
 
@@ -167,7 +179,8 @@ fn wait_for_thread(
             Err(error) => return Err(error),
         };
         let inside = writes.iter().any(|write| {
-            rip >= write.address + write.first_instruction_len as u64 && rip < write.address + write.new.len() as u64
+            rip >= write.address.saturating_add(write.first_instruction_len as u64)
+                && rip < write.address.saturating_add(write.new.len() as u64)
         });
         if !inside {
             return Ok(());

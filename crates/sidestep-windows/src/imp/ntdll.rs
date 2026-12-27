@@ -49,16 +49,22 @@ struct Context([u8; 0x4D0]);
 impl Context {
     fn new(flags: u32) -> Self {
         let mut context = Context([0; 0x4D0]);
-        context.0[CONTEXT_FLAGS..CONTEXT_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
+        if let Some(field) = context.0.get_mut(CONTEXT_FLAGS..).and_then(|rest| rest.first_chunk_mut::<4>()) {
+            *field = flags.to_le_bytes();
+        }
         context
     }
 
+    /// Reads the 8-byte field at `offset`; every offset used is a constant inside the structure.
     fn read_u64(&self, offset: usize) -> u64 {
-        u64::from_le_bytes(self.0[offset..offset + 8].try_into().unwrap_or_default())
+        let field = self.0.get(offset..).and_then(|rest| rest.first_chunk::<8>());
+        field.map_or(0, |field| u64::from_le_bytes(*field))
     }
 
     fn write_u64(&mut self, offset: usize, value: u64) {
-        self.0[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        if let Some(field) = self.0.get_mut(offset..).and_then(|rest| rest.first_chunk_mut::<8>()) {
+            *field = value.to_le_bytes();
+        }
     }
 }
 

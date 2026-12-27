@@ -37,15 +37,16 @@ pub unsafe fn find_module(name: &str) -> Option<u64> {
     // SAFETY: the PEB and the loader data it points to live for the whole process.
     // The caller guarantees the module list is not being changed.
     unsafe {
-        let ldr = *((peb + PEB_LDR) as *const usize);
-        let head = ldr + LDR_IN_LOAD_ORDER_MODULE_LIST;
+        // The loader's structures are in mapped memory, so these offsets never wrap.
+        let ldr = *(peb.wrapping_add(PEB_LDR) as *const usize);
+        let head = ldr.wrapping_add(LDR_IN_LOAD_ORDER_MODULE_LIST);
         let mut link = *(head as *const usize);
         while link != head {
-            let name_length = *((link + ENTRY_BASE_DLL_NAME) as *const u16) as usize / 2;
-            let name_buffer = *((link + ENTRY_BASE_DLL_NAME + 8) as *const *const u16);
-            let entry_name = core::slice::from_raw_parts(name_buffer, name_length);
+            let name_bytes = *(link.wrapping_add(ENTRY_BASE_DLL_NAME) as *const u16);
+            let name_buffer = *(link.wrapping_add(ENTRY_BASE_DLL_NAME + 8) as *const *const u16);
+            let entry_name = core::slice::from_raw_parts(name_buffer, usize::from(name_bytes / 2));
             if eq_ignore_ascii_case(entry_name, name) {
-                return Some(*((link + ENTRY_DLL_BASE) as *const u64));
+                return Some(*(link.wrapping_add(ENTRY_DLL_BASE) as *const u64));
             }
             link = *(link as *const usize);
         }

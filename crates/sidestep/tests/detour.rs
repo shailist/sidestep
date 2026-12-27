@@ -98,7 +98,7 @@ type Nullary = unsafe extern "C" fn() -> u64;
 
 fn hooks() -> &'static Sidestep {
     static HOOKS: spin::Once<Sidestep> = spin::Once::new();
-    HOOKS.call_once(|| sidestep::new(NtdllExports::resolve().expect("ntdll resolves"), NearPool::new()))
+    HOOKS.call_once(|| sidestep::new(NtdllExports::resolve().expect("ntdll resolves"), NearPool::new()).expect("the instance is created"))
 }
 
 fn call(function: Binary, a: i32, b: i32) -> i32 {
@@ -115,26 +115,26 @@ fn install(detour: &'static Detour<Binary>, target: Binary, function: Binary) {
 
 fn remove(detour: &'static Detour<Binary>) {
     let mut transaction = hooks().transaction();
-    transaction.remove(detour);
+    transaction.remove(detour).unwrap();
     transaction.prepare().unwrap().commit(&PlainWrite).unwrap();
 }
 
 static ADD: Detour<Binary> = Detour::new();
 unsafe extern "C" fn add_detour(a: i32, b: i32) -> i32 {
     // SAFETY: the detour runs only while ADD is installed.
-    unsafe { ADD.original()(a, b) * 10 }
+    unsafe { ADD.original().unwrap()(a, b) * 10 }
 }
 
 #[test]
 fn install_pause_resume_remove_and_reinstall() {
     let target = sidestep_test_add as Binary;
     assert_eq!(call(target, 2, 3), 5);
-    assert!(ADD.try_original().is_none());
+    assert!(ADD.original().is_none());
 
     install(&ADD, target, add_detour);
     assert!(ADD.is_installed());
     assert_eq!(call(target, 2, 3), 50);
-    assert_eq!(call(ADD.original(), 2, 3), 5);
+    assert_eq!(call(ADD.original().unwrap(), 2, 3), 5);
 
     ADD.pause().unwrap();
     assert!(ADD.is_paused());
@@ -146,7 +146,7 @@ fn install_pause_resume_remove_and_reinstall() {
     assert!(!ADD.is_installed());
     assert_eq!(call(target, 2, 3), 5);
     assert_eq!(
-        call(ADD.original(), 2, 3),
+        call(ADD.original().unwrap(), 2, 3),
         5,
         "the trampoline stays callable after removal"
     );
@@ -161,7 +161,7 @@ fn install_pause_resume_remove_and_reinstall() {
 static BRANCH: Detour<Binary> = Detour::new();
 unsafe extern "C" fn branch_detour(a: i32, b: i32) -> i32 {
     // SAFETY: as above.
-    unsafe { BRANCH.original()(a, b) + 1 }
+    unsafe { BRANCH.original().unwrap()(a, b) + 1 }
 }
 
 #[test]
@@ -176,7 +176,7 @@ fn relocates_a_short_conditional_jump() {
 static LOAD: Detour<Binary> = Detour::new();
 unsafe extern "C" fn load_detour(a: i32, b: i32) -> i32 {
     // SAFETY: as above.
-    unsafe { -LOAD.original()(a, b) }
+    unsafe { -LOAD.original().unwrap()(a, b) }
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn relocates_a_rip_relative_load() {
 static THUNK: Detour<Binary> = Detour::new();
 unsafe extern "C" fn thunk_detour(a: i32, b: i32) -> i32 {
     // SAFETY: as above.
-    unsafe { THUNK.original()(a, b) * 100 }
+    unsafe { THUNK.original().unwrap()(a, b) * 100 }
 }
 
 #[test]
@@ -227,7 +227,7 @@ static TWICE: Detour<Binary> = Detour::new();
 #[test]
 fn refuses_to_install_twice_and_to_remove_what_is_not_installed() {
     let mut transaction = hooks().transaction();
-    transaction.remove(&TWICE);
+    transaction.remove(&TWICE).unwrap();
     assert_eq!(transaction.prepare().err().unwrap().kind(), ErrorKind::HookState);
 }
 
@@ -240,7 +240,7 @@ unsafe extern "system" {
 static PROCESS_ID: Detour<GetCurrentProcessIdFn> = Detour::new();
 unsafe extern "system" fn process_id_detour() -> u32 {
     // SAFETY: as above.
-    unsafe { PROCESS_ID.original()() ^ 0xFFFF_FFFF }
+    unsafe { PROCESS_ID.original().unwrap()() ^ 0xFFFF_FFFF }
 }
 
 #[test]
@@ -255,7 +255,7 @@ fn hooks_a_system_function_through_its_import_thunks() {
     // SAFETY: GetCurrentProcessId takes no arguments.
     assert_eq!(unsafe { black_box(target)() }, real ^ 0xFFFF_FFFF);
     let mut transaction = hooks().transaction();
-    transaction.remove(&PROCESS_ID);
+    transaction.remove(&PROCESS_ID).unwrap();
     transaction.prepare().unwrap().commit(&PlainWrite).unwrap();
     // SAFETY: as above.
     assert_eq!(unsafe { black_box(target)() }, real);
@@ -267,11 +267,11 @@ fn a_stale_plan_fails_and_is_not_returned() {
     static OTHER: Detour<Binary> = Detour::new();
     unsafe extern "C" fn stale_detour(a: i32, b: i32) -> i32 {
         // SAFETY: as above.
-        unsafe { STALE.original()(a, b) }
+        unsafe { STALE.original().unwrap()(a, b) }
     }
     unsafe extern "C" fn other_detour(a: i32, b: i32) -> i32 {
         // SAFETY: as above.
-        unsafe { OTHER.original()(a, b) - 1 }
+        unsafe { OTHER.original().unwrap()(a, b) - 1 }
     }
     let target = sidestep_test_stale as Binary;
 
@@ -313,7 +313,7 @@ fn the_detour_sees_the_real_return_address() {
         "the detour's return address is the instruction after the caller's call"
     );
     let mut transaction = hooks().transaction();
-    transaction.remove(&RETURN_ADDRESS);
+    transaction.remove(&RETURN_ADDRESS).unwrap();
     transaction.prepare().unwrap().commit(&PlainWrite).unwrap();
     // SAFETY: as above.
     assert_eq!(unsafe { black_box(sidestep_test_constant as Nullary)() }, 12345678);

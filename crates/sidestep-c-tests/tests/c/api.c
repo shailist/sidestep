@@ -1,0 +1,214 @@
+// Tests of sidestep's C interface, called from tests/c.rs.
+// Each test returns 0 when it passes, or the line of the first check that failed.
+
+#include <sidestep.h>
+#include <string.h>
+
+#define CHECK(condition)  \
+    do {                  \
+        if (!(condition)) \
+            return __LINE__; \
+    } while (0)
+
+typedef int (*binary_function)(int, int);
+
+static sidestep_instance *instance(void) {
+    static sidestep_instance *created;
+    if (created == NULL && sidestep_instance_create(NULL, &created, NULL) != SIDESTEP_OK)
+        return NULL;
+    return created;
+}
+
+static sidestep_status commit_with(sidestep_transaction *transaction, const sidestep_commit_options *options) {
+    sidestep_plan *plan;
+    sidestep_status status = sidestep_prepare(&transaction, &plan, NULL);
+    if (status != SIDESTEP_OK)
+        return status;
+    status = sidestep_commit(&plan, options, NULL);
+    sidestep_plan_destroy(plan);
+    return status;
+}
+
+static sidestep_detour add_detour;
+static binary_function add_original;
+
+static int add_times_ten(int a, int b) {
+    return add_original(a, b) * 10;
+}
+
+int sidestep_c_test_detour(binary_function target) {
+    sidestep_transaction *transaction;
+    CHECK(instance() != NULL);
+    CHECK(!sidestep_detour_is_installed(&add_detour));
+    CHECK(sidestep_detour_original(&add_detour) == NULL);
+
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_detour(transaction, &add_detour, (void *)target, (void *)add_times_ten,
+                                  (void **)&add_original, NULL, NULL) == SIDESTEP_OK);
+    CHECK(commit_with(transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_detour_is_installed(&add_detour));
+    CHECK((void *)add_original == sidestep_detour_original(&add_detour));
+    CHECK(target(2, 3) == 50);
+
+    CHECK(sidestep_detour_pause(&add_detour, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_detour_is_paused(&add_detour));
+    CHECK(target(2, 3) == 5);
+    CHECK(sidestep_detour_resume(&add_detour, NULL) == SIDESTEP_OK);
+    CHECK(target(2, 3) == 50);
+
+    // Installing a hook that is already installed fails when the transaction is prepared.
+    sidestep_plan *plan = NULL;
+    sidestep_error error;
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_detour(transaction, &add_detour, (void *)target, (void *)add_times_ten, NULL, NULL, NULL)
+          == SIDESTEP_OK);
+    CHECK(sidestep_prepare(&transaction, &plan, &error) == SIDESTEP_STATUS_HOOK_STATE);
+    CHECK(transaction == NULL && plan == NULL);
+    CHECK(error.status == SIDESTEP_STATUS_HOOK_STATE && error.has_address);
+
+    sidestep_commit_options plain = {.size = sizeof plain, .protocol = SIDESTEP_PROTOCOL_PLAIN_WRITE};
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_remove_detour(transaction, &add_detour, NULL) == SIDESTEP_OK);
+    CHECK(commit_with(transaction, &plain) == SIDESTEP_OK);
+    CHECK(!sidestep_detour_is_installed(&add_detour));
+    CHECK(target(2, 3) == 5);
+    CHECK(add_original(2, 3) == 5);
+    return 0;
+}
+
+int sidestep_c_test_rejected_arguments(binary_function target) {
+    static sidestep_detour detour;
+    sidestep_transaction *transaction;
+    sidestep_error error;
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+
+    sidestep_install_options unknown_flag = {.size = sizeof unknown_flag, .flags = 0x100};
+    CHECK(sidestep_install_detour(transaction, &detour, (void *)target, (void *)add_times_ten, NULL, &unknown_flag,
+                                  &error) == SIDESTEP_STATUS_INVALID_ARGUMENT);
+    CHECK(error.status == SIDESTEP_STATUS_INVALID_ARGUMENT);
+
+    sidestep_install_options too_large = {.size = sizeof too_large + 4};
+    CHECK(sidestep_install_detour(transaction, &detour, (void *)target, (void *)add_times_ten, NULL, &too_large, NULL)
+          == SIDESTEP_STATUS_INVALID_ARGUMENT);
+    CHECK(sidestep_install_detour(transaction, &detour, (void *)target, NULL, NULL, NULL, NULL)
+          == SIDESTEP_STATUS_INVALID_ARGUMENT);
+    CHECK(sidestep_install_detour(transaction, NULL, (void *)target, (void *)add_times_ten, NULL, NULL, NULL)
+          == SIDESTEP_STATUS_INVALID_ARGUMENT);
+
+    // The rejected installs left the transaction empty, so its plan writes nothing.
+    sidestep_install_options no_jumps = {
+        .size = sizeof no_jumps,
+        .flags = SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED,
+        .patch_shape = SIDESTEP_PATCH_SHAPE_REL32,
+        .max_jumps_followed = 0,
+    };
+    CHECK(sidestep_install_detour(transaction, &detour, (void *)target, (void *)add_times_ten, NULL, &no_jumps, NULL)
+          == SIDESTEP_OK);
+    sidestep_plan *plan;
+    CHECK(sidestep_prepare(&transaction, &plan, NULL) == SIDESTEP_OK);
+
+    // Options the protocol does not use are rejected, and the plan is left for another try.
+    sidestep_commit_options timed_plain_write = {
+        .size = sizeof timed_plain_write,
+        .protocol = SIDESTEP_PROTOCOL_PLAIN_WRITE,
+        .timeout_milliseconds = 10,
+    };
+    CHECK(sidestep_commit(&plan, &timed_plain_write, &error) == SIDESTEP_STATUS_INVALID_ARGUMENT);
+    CHECK(plan != NULL);
+    sidestep_plan_destroy(plan);
+    CHECK(!sidestep_detour_is_installed(&detour));
+    CHECK(target(2, 3) == 5);
+
+    CHECK(strcmp(sidestep_status_description(SIDESTEP_STATUS_TIMEOUT), "timed out") == 0);
+    CHECK(strcmp(sidestep_status_description(-1), "unknown status") == 0);
+    return 0;
+}
+
+typedef struct counter {
+    int calls;
+    int destroyed;
+} counter;
+
+static void count_and_scale_rdx(sidestep_context *context, void *user_data) {
+    ((counter *)user_data)->calls += 1;
+    context->rdx *= 10;
+}
+
+static void count_destroy(void *user_data) {
+    ((counter *)user_data)->destroyed += 1;
+}
+
+// `target` returns a + b + 16, and `site` is the instruction that adds b.
+int sidestep_c_test_context_hook(binary_function target, void *site) {
+    static sidestep_context_hook hook;
+    static counter committed;
+    counter abandoned = {0};
+    counter rejected = {0};
+    sidestep_transaction *transaction;
+    sidestep_context_hook_options options = {.size = sizeof options, .destroy_user_data = count_destroy};
+
+    // A plan freed without a commit releases its user data.
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_context_hook(transaction, &hook, site, count_and_scale_rdx, &abandoned, &options, NULL)
+          == SIDESTEP_OK);
+    sidestep_plan *plan;
+    CHECK(sidestep_prepare(&transaction, &plan, NULL) == SIDESTEP_OK);
+    CHECK(abandoned.destroyed == 0);
+    sidestep_plan_destroy(plan);
+    CHECK(abandoned.destroyed == 1 && abandoned.calls == 0);
+
+    // A rejected install releases its user data at once.
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_context_hook(transaction, &hook, site, NULL, &rejected, &options, NULL)
+          == SIDESTEP_STATUS_INVALID_ARGUMENT);
+    CHECK(rejected.destroyed == 1);
+
+    // A committed hook keeps its user data for good, even after removal.
+    CHECK(sidestep_install_context_hook(transaction, &hook, site, count_and_scale_rdx, &committed, &options, NULL)
+          == SIDESTEP_OK);
+    CHECK(commit_with(transaction, NULL) == SIDESTEP_OK);
+    CHECK(target(1, 2) == 1 + 20 + 16);
+    CHECK(committed.calls == 1);
+
+    CHECK(sidestep_context_hook_pause(&hook, NULL) == SIDESTEP_OK);
+    CHECK(target(1, 2) == 1 + 2 + 16);
+    CHECK(sidestep_context_hook_resume(&hook, NULL) == SIDESTEP_OK);
+    CHECK(target(1, 2) == 1 + 20 + 16);
+
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_remove_context_hook(transaction, &hook, NULL) == SIDESTEP_OK);
+    CHECK(commit_with(transaction, NULL) == SIDESTEP_OK);
+    CHECK(target(1, 2) == 1 + 2 + 16);
+    CHECK(committed.calls == 2 && committed.destroyed == 0);
+    return 0;
+}
+
+static void set_xmm1(sidestep_context *context, void *user_data) {
+    uint8_t value[16];
+    memset(value, 0, sizeof value);
+    memcpy(value, user_data, sizeof(uint64_t));
+    sidestep_context_set_xmm(context, 1, value);
+}
+
+// `target` returns its argument, kept in xmm1 across `site`.
+int sidestep_c_test_vector_registers(uint64_t (*target)(uint64_t), void *site) {
+    static sidestep_context_hook hook;
+    static uint64_t replacement = 0x1122334455667788;
+    sidestep_transaction *transaction;
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_context_hook(transaction, &hook, site, set_xmm1, &replacement, NULL, NULL) == SIDESTEP_OK);
+    CHECK(commit_with(transaction, NULL) == SIDESTEP_OK);
+    CHECK(target(7) == replacement);
+    return 0;
+}
+
+int sidestep_c_test_context_accessors(void) {
+    sidestep_context context;
+    uint8_t value[16];
+    memset(&context, 0, sizeof context);
+    // Without saved vector state there are no registers to read.
+    CHECK(sidestep_context_get_xmm(&context, 0, value) == SIDESTEP_STATUS_INVALID_ARGUMENT);
+    CHECK(sizeof(sidestep_context) == 19 * 8);
+    CHECK(sizeof(sidestep_detour) == 64 && sizeof(sidestep_context_hook) == 64);
+    return 0;
+}

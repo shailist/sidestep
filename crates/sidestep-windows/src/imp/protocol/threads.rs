@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 use sidestep_core::os::{SystemCalls, ThreadHandle};
-use sidestep_core::{Error, ErrorKind, Result};
+use sidestep_core::{Error, ErrorKind, Result, fallible};
 
 /// The status `NtSuspendThread` returns for a thread that is exiting; such a thread runs no more user code.
 const STATUS_THREAD_IS_TERMINATING: i32 = 0xC000_004B_u32 as i32;
@@ -96,8 +96,14 @@ fn consider(
     }
     match system.suspend(handle) {
         Ok(()) => {
-            suspended.push(Suspended { handle, id });
-            Ok(true)
+            // The capacity check above guarantees room, so this does not allocate while threads are suspended.
+            match fallible::push(suspended, Suspended { handle, id }) {
+                Ok(()) => Ok(true),
+                Err(error) => {
+                    let _ = system.resume(handle);
+                    Err(SuspendFailure::Failed(error))
+                }
+            }
         }
         Err(error) if error.os_status() == Some(STATUS_THREAD_IS_TERMINATING) => Ok(false),
         Err(error) => Err(SuspendFailure::Failed(error)),
@@ -120,11 +126,11 @@ pub fn suspend_with_retries(system: &dyn SystemCalls, selection: &ThreadSelectio
     const ATTEMPTS: usize = 8;
     let mut capacity = 64;
     for _ in 0..ATTEMPTS {
-        let mut suspended = Vec::with_capacity(capacity);
+        let mut suspended = fallible::vec_with_capacity(capacity)?;
         match suspend_selected(system, selection, &mut suspended) {
             Ok(()) => return Ok(suspended),
             Err(SuspendFailure::BufferFull) => {
-                capacity = suspended.len() * 2;
+                capacity = suspended.len().saturating_mul(2);
                 resume_all(system, &mut suspended);
             }
             Err(SuspendFailure::Failed(error)) => {

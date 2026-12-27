@@ -112,8 +112,7 @@ impl GateEvents for GateTable {
         }
         ensure_handler(system)?;
         for write in writes {
-            let index = take_gate_index();
-            let gate = &GATES[index];
+            let gate = take_gate();
             gate.address.store(write.address, Ordering::Relaxed);
             gate.redirect.store(write.equivalent_code, Ordering::Relaxed);
             gate.state.store(Gate::ACTIVE, Ordering::Release);
@@ -133,11 +132,14 @@ impl GateEvents for GateTable {
 }
 
 /// The next table entry that is not active, in round-robin order, so retired entries are reused oldest first.
-fn take_gate_index() -> usize {
+/// At most half the table is active at a time, so the search ends.
+fn take_gate() -> &'static Gate {
     loop {
         let index = NEXT_GATE.fetch_add(1, Ordering::Relaxed) % GATE_COUNT;
-        if GATES[index].state.load(Ordering::Acquire) != Gate::ACTIVE {
-            return index;
+        if let Some(gate) = GATES.get(index)
+            && gate.state.load(Ordering::Acquire) != Gate::ACTIVE
+        {
+            return gate;
         }
     }
 }
@@ -159,18 +161,24 @@ unsafe extern "system" fn handle_exception(pointers: *mut ExceptionPointers) -> 
         let record = pointers.record;
         let code = *(record as *const u32);
         let address = *(record.add(EXCEPTION_RECORD_ADDRESS) as *const u64);
-        let fault = match code {
-            STATUS_PRIVILEGED_INSTRUCTION => Fault::Privileged,
-            STATUS_ACCESS_VIOLATION if is_general_protection(record) => Fault::GeneralProtection,
-            _ => return EXCEPTION_CONTINUE_SEARCH,
+        let may_be_a_gate = match code {
+            STATUS_PRIVILEGED_INSTRUCTION => true,
+            STATUS_ACCESS_VIOLATION => is_general_protection(record),
+            _ => false,
         };
+        if !may_be_a_gate {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         for gate in &GATES {
             if gate.address.load(Ordering::Relaxed) != address {
                 continue;
             }
             let state = gate.state.load(Ordering::Acquire);
             let byte = core::ptr::read_volatile(address as *const u8);
-            if state == Gate::ACTIVE && fault == Fault::Privileged && byte == GATE_BYTE {
+            // Either fault form counts here: a thread can hit one commit's gate,
+            // have the kernel decode after that gate is replaced, and reach the handler after the next commit gated the address again.
+            // The thread has executed nothing at the address, so the equivalent code is still where it continues.
+            if state == Gate::ACTIVE && byte == GATE_BYTE {
                 let redirect = gate.redirect.load(Ordering::Relaxed);
                 *(pointers.context.add(CONTEXT_RIP) as *mut u64) = redirect;
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -185,16 +193,11 @@ unsafe extern "system" fn handle_exception(pointers: *mut ExceptionPointers) -> 
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Fault {
-    Privileged,
-    /// `hlt` raises a general-protection fault, and the kernel decodes the faulting instruction to name it.
-    /// If the gate was replaced before the kernel decoded it, the kernel sees an ordinary instruction
-    /// and reports an access violation instead, with `u64::MAX` as the faulting data address.
-    GeneralProtection,
-}
-
 /// Returns whether an access violation came from a general-protection fault rather than from a memory access.
+///
+/// `hlt` raises a general-protection fault, and the kernel decodes the faulting instruction to name it.
+/// If the gate was replaced before the kernel decoded it, the kernel sees an ordinary instruction
+/// and reports an access violation instead, with `u64::MAX` as the faulting data address.
 ///
 /// # Safety
 ///
@@ -229,24 +232,24 @@ fn install_handler(system: &dyn SystemCalls) -> Result<HandlerStub> {
 
     // Any address works, since the stub jumps through a slot; searching near the handler keeps the search short.
     let block = find_free_block(system, Displacement::Rel32.window(handler), handler, granularity)?;
+    // The block holds at least two pages: the stub and the fallback in the first, the slot at the start of the second.
+    let code = AddressRange::with_len(block, page)
+        .filter(|_| page.checked_mul(2).is_some_and(|two_pages| two_pages <= granularity))
+        .ok_or(Error::new(ErrorKind::Unsupported).in_strategy(NAME))?;
     system.allocate(block, granularity, Protection::ReadWrite)?;
-    let slot = block + page;
-    let fallback = block + 16;
+    let slot = code.end;
+    let fallback = block.wrapping_add(16);
     // SAFETY: the block was just committed read-write, and nothing runs it yet.
     unsafe {
         // jmp [rip + (slot - (block + 6))]
-        let displacement = (slot - (block + 6)) as i32;
+        let displacement = page.wrapping_sub(6) as i32;
         let jump = [0xFF, 0x25];
         core::ptr::copy_nonoverlapping(jump.as_ptr(), block as *mut u8, 2);
-        core::ptr::write_unaligned((block + 2) as *mut i32, displacement);
+        core::ptr::write_unaligned(block.wrapping_add(2) as *mut i32, displacement);
         // xor eax, eax; ret
         core::ptr::copy_nonoverlapping([0x31, 0xC0, 0xC3].as_ptr(), fallback as *mut u8, 3);
         core::ptr::write_volatile(slot as *mut u64, handler);
     }
-    let code = AddressRange {
-        start: block,
-        end: block + page,
-    };
     system.protect(code, Protection::ReadExecute)?;
     let _ = system.flush_instruction_cache(code);
 
@@ -330,11 +333,11 @@ mod tests {
         let gated_address = gated.as_ptr() as u64;
         let patched = [0xE9u8];
         let patched_address = patched.as_ptr() as u64;
-        let active = &GATES[take_gate_index()];
+        let active = take_gate();
         active.address.store(gated_address, Ordering::Relaxed);
         active.redirect.store(0x1234_5678, Ordering::Relaxed);
         active.state.store(Gate::ACTIVE, Ordering::Release);
-        let retired = &GATES[take_gate_index()];
+        let retired = take_gate();
         retired.address.store(patched_address, Ordering::Relaxed);
         retired.state.store(Gate::RETIRED, Ordering::Release);
 

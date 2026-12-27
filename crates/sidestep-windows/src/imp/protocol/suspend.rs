@@ -83,7 +83,7 @@ unsafe fn relocate_and_write(
     // The patches are written, so the commit has succeeded: failures here are ignored rather than reported.
     let before = suspended.len();
     let _ = suspend_selected(system, selection, suspended);
-    for thread in &suspended[before..] {
+    for thread in suspended.get(before..).unwrap_or_default() {
         let _ = move_out_of_writes(system, *thread, writes, moves);
     }
     Ok(())
@@ -106,7 +106,7 @@ fn move_out_of_writes(
     };
     let inside = writes
         .iter()
-        .any(|write| rip > write.address && rip < write.address + write.new.len() as u64);
+        .any(|write| rip > write.address && rip < write.address.saturating_add(write.new.len() as u64));
     if !inside {
         return Ok(());
     }

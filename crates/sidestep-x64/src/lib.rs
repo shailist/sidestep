@@ -1,26 +1,44 @@
 //! x64 support for sidestep: decoding the code at a target, relocating it into a trampoline,
-//! and encoding stubs and patches.
+//! and encoding stubs, patches and the entry code of context hooks.
 //!
 //! Decoding uses iced-x86.
 //! Relocation planning is sidestep's own: it chooses an encoding for every instruction
 //! and keeps an exact map from original to relocated instruction offsets.
 
 #![no_std]
+// sidestep never panics: every failure is handled or returned as an error.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )
+)]
 
 extern crate alloc;
 
+pub mod context;
 pub mod decode;
 pub mod relocate;
 pub mod shape;
 
+pub use context::Context;
 pub use decode::decode_covering;
 pub use relocate::relocate;
 pub use shape::Rel32;
 
 use alloc::vec::Vec;
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
-use sidestep_core::arch::{Analysis, Architecture, JumpTarget, PatchBytes, PatchShape, Relocated};
-use sidestep_core::{Displacement, Error, ErrorKind, Result};
+use sidestep_core::arch::{
+    Analysis, Architecture, ContextEntryCode, ContextEntryRequest, JumpTarget, PatchBytes, PatchShape, Relocated,
+};
+use sidestep_core::{Displacement, Error, ErrorKind, Result, fallible};
 
 /// The x64 architecture.
 #[derive(Clone, Copy, Debug, Default)]
@@ -64,23 +82,22 @@ impl Architecture for X64 {
 
     fn analyze(&self, code: &[u8], address: u64, min_len: usize) -> Result<Analysis> {
         let instructions = decode_covering(code, address, min_len)?;
-        let len = instructions.iter().map(Instruction::len).sum();
-        let inner_calls = instructions
-            .iter()
-            .take(instructions.len().saturating_sub(1))
-            .filter(|instruction| {
-                matches!(
-                    instruction.flow_control(),
-                    FlowControl::Call | FlowControl::IndirectCall
-                )
-            })
-            .map(Instruction::ip)
-            .collect();
-        let references = instructions
-            .iter()
-            .filter(|instruction| instruction.is_ip_rel_memory_operand() && !is_lea(instruction))
-            .map(Instruction::ip_rel_memory_address)
-            .collect();
+        let len = total_len(&instructions);
+        let mut inner_calls = Vec::new();
+        for instruction in instructions.iter().take(instructions.len().saturating_sub(1)) {
+            if matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                fallible::push(&mut inner_calls, instruction.ip())?;
+            }
+        }
+        let mut references = Vec::new();
+        for instruction in &instructions {
+            if instruction.is_ip_rel_memory_operand() && !is_lea(instruction) {
+                fallible::push(&mut references, instruction.ip_rel_memory_address())?;
+            }
+        }
         Ok(Analysis {
             len,
             instruction_count: instructions.len(),
@@ -91,15 +108,18 @@ impl Architecture for X64 {
     }
 
     fn relocated_len_bound(&self, instruction_count: usize) -> usize {
-        instruction_count * MAX_RELOCATED_INSTRUCTION_LEN + relocate::ABSOLUTE_JUMP_LEN as usize
+        instruction_count
+            .saturating_mul(MAX_RELOCATED_INSTRUCTION_LEN)
+            .saturating_add(relocate::ABSOLUTE_JUMP_LEN as usize)
     }
 
     fn relocate(&self, code: &[u8], address: u64, len: usize, new_address: u64) -> Result<Relocated> {
         let instructions: Vec<Instruction> = decode_covering(code, address, len)?;
-        if instructions.iter().map(Instruction::len).sum::<usize>() != len {
+        let resume = address.checked_add(len as u64);
+        let (Some(resume), true) = (resume, total_len(&instructions) == len) else {
             return Err(Error::new(ErrorKind::InvalidArgument).at(address));
-        }
-        relocate(code, &instructions, new_address, address + len as u64)
+        };
+        relocate(code, &instructions, new_address, resume)
     }
 
     fn stub_len(&self) -> usize {
@@ -107,12 +127,24 @@ impl Architecture for X64 {
     }
 
     fn encode_stub(&self, stub: u64, switch: u64, out: &mut PatchBytes) -> Result<()> {
-        let displacement = Displacement::Rel32
-            .between(stub + STUB_LEN as u64, switch)
+        let displacement = stub
+            .checked_add(STUB_LEN as u64)
+            .and_then(|end| Displacement::Rel32.between(end, switch))
             .ok_or(Error::new(ErrorKind::OutOfRange).at(stub))?;
         out.extend(&[0xFF, 0x25])?;
         out.extend(&(displacement as i32).to_le_bytes())
     }
+
+    fn encode_context_entry(&self, request: &ContextEntryRequest, address: u64) -> Result<ContextEntryCode> {
+        context::encode_context_entry(request, address)
+    }
+}
+
+/// The number of bytes `instructions` cover. Each is at most 15 bytes, so the sum saturates only on absurd input.
+fn total_len(instructions: &[Instruction]) -> usize {
+    instructions
+        .iter()
+        .fold(0usize, |total, instruction| total.saturating_add(instruction.len()))
 }
 
 fn is_lea(instruction: &Instruction) -> bool {

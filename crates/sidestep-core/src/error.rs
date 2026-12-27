@@ -76,18 +76,18 @@ impl InstructionBytes {
 
     /// Stores the first [`Self::CAPACITY`] bytes of `bytes`.
     pub fn new(bytes: &[u8]) -> Self {
-        let len = bytes.len().min(Self::CAPACITY);
         let mut stored = [0u8; Self::CAPACITY];
-        stored[..len].copy_from_slice(&bytes[..len]);
-        InstructionBytes {
-            bytes: stored,
-            len: len as u8,
+        let mut len = 0u8;
+        for (slot, &byte) in stored.iter_mut().zip(bytes) {
+            *slot = byte;
+            len = len.wrapping_add(1);
         }
+        InstructionBytes { bytes: stored, len }
     }
 
     /// The stored bytes.
     pub fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len as usize]
+        self.bytes.get(..self.len as usize).unwrap_or_default()
     }
 }
 

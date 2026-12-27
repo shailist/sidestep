@@ -1,14 +1,15 @@
 //! Stress tests of the thread-safety protocols: threads call a target in a tight loop
-//! while the main thread installs, pauses, resumes and removes a detour on it.
+//! while the main thread installs, pauses, resumes and removes a detour or a context hook on it.
 //!
-//! Every call must return either the original result or the detour's, and the process must not crash.
+//! Every call must return either the original result or the hooked one, and the process must not crash.
 //! The targets' first instructions are short, so the callers are often inside the overwritten bytes during a commit.
 
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use core::hint::black_box;
 use sidestep::{
-    Detour, ErrorKind, ExceptionGate, NearPool, NtdllExports, Sidestep, SpinGate, SuspendAndRelocate, ThreadSafety,
+    ContextHook, ContextHooks, Detour, ErrorKind, ExceptionGate, NearPool, NtdllExports, Sidestep, SpinGate,
+    SuspendAndRelocate, ThreadSafety, Transaction,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,6 +62,21 @@ core::arch::global_asm!(
     "    call r8",
     "    lea eax, [rcx + rdx]",
     "    ret",
+    // Targets for the context hooks, the same shape as the spin target.
+    ".globl sidestep_stress_context_exception",
+    "sidestep_stress_context_exception:",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    nop",
+    "    nop",
+    "    ret",
+    ".globl sidestep_stress_context_suspend",
+    "sidestep_stress_context_suspend:",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    nop",
+    "    nop",
+    "    ret",
     ".globl sidestep_return",
     "sidestep_return:",
     "    ret",
@@ -76,23 +92,67 @@ unsafe extern "C" {
     fn sidestep_return();
     fn sidestep_stress_exception_2(a: i32, b: i32) -> i32;
     fn sidestep_one_byte_first(a: i32, b: i32) -> i32;
+    fn sidestep_stress_context_exception(a: i32, b: i32) -> i32;
+    fn sidestep_stress_context_suspend(a: i32, b: i32) -> i32;
 }
 
 fn hooks() -> &'static Sidestep {
     static HOOKS: spin::Once<Sidestep> = spin::Once::new();
-    HOOKS.call_once(|| sidestep::new(NtdllExports::resolve().expect("ntdll resolves"), NearPool::new()))
+    HOOKS.call_once(|| sidestep::new(NtdllExports::resolve().expect("ntdll resolves"), NearPool::new()).expect("the instance is created"))
 }
 
 const CALLERS: usize = 4;
 const CYCLES: usize = 300;
 
-/// Counts of calls that returned the original result and the detour's.
+/// Counts of calls that returned the original result and the hooked one.
 struct Outcome {
     original: u64,
     detoured: u64,
 }
 
 fn stress(target: Binary, detour: &'static Detour<Binary>, function: Binary, protocol: &dyn ThreadSafety) -> Outcome {
+    let install = |transaction: &mut Transaction| {
+        // SAFETY: the targets are this file's assembly functions, and the detours match their signature.
+        unsafe { transaction.install(detour, target, function) }.unwrap();
+    };
+    let pause_and_resume = || {
+        detour.pause().unwrap();
+        detour.resume().unwrap();
+    };
+    stress_hook(target, install, detour, pause_and_resume, protocol)
+}
+
+/// Hooks `target` so that it returns ten times its result, until `context.rcx` and `context.rdx` are scaled at its entry.
+fn stress_context(target: Binary, hook: &'static ContextHook, protocol: &dyn ThreadSafety) -> Outcome {
+    let install = |transaction: &mut Transaction| {
+        let callback = |context: &mut sidestep::Context| {
+            context.rcx *= 10;
+            context.rdx *= 10;
+        };
+        // SAFETY: the target is the entry of this file's assembly function, and nothing jumps into its first bytes.
+        unsafe { transaction.install_context_hook(hook, target as usize as u64, callback) }.unwrap();
+    };
+    let pause_and_resume = || {
+        hook.pause().unwrap();
+        hook.resume().unwrap();
+    };
+    stress_hook(target, install, hook, pause_and_resume, protocol)
+}
+
+/// Calls `target` from several threads while installing and removing a hook on it under `protocol`.
+fn stress_hook(
+    target: Binary,
+    install: impl Fn(&mut Transaction),
+    hook: &'static impl sidestep::Hook,
+    pause_and_resume: impl Fn(),
+    protocol: &dyn ThreadSafety,
+) -> Outcome {
+    // Run one stress test at a time.
+    // Every commit reads the registers of each thread, which waits until a preempted thread runs again,
+    // so commits slow down sharply once busy threads outnumber processors.
+    // On a 20-processor machine, all 8 stress tests at once (40 busy threads) took 156 s instead of 2.5 s.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let stop = Arc::new(AtomicBool::new(false));
     let original = Arc::new(AtomicU64::new(0));
     let detoured = Arc::new(AtomicU64::new(0));
@@ -118,20 +178,18 @@ fn stress(target: Binary, detour: &'static Detour<Binary>, function: Binary, pro
 
     for cycle in 0..CYCLES {
         let mut transaction = hooks().transaction();
-        // SAFETY: the targets are this file's assembly functions, and the detours match their signature.
-        unsafe { transaction.install(detour, target, function) }.unwrap();
+        install(&mut transaction);
         transaction
             .prepare()
             .unwrap()
             .commit(protocol)
             .unwrap_or_else(|failure| panic!("install {cycle} failed: {}", failure.error));
         if cycle % 3 == 0 {
-            detour.pause().unwrap();
-            detour.resume().unwrap();
+            pause_and_resume();
         }
         std::thread::yield_now();
         let mut transaction = hooks().transaction();
-        transaction.remove(detour);
+        transaction.remove(hook).unwrap();
         transaction
             .prepare()
             .unwrap()
@@ -154,7 +212,7 @@ macro_rules! detour_times_ten {
         static $detour: Detour<Binary> = Detour::new();
         unsafe extern "C" fn $function(a: i32, b: i32) -> i32 {
             // SAFETY: the detour runs only once its hook is installed.
-            unsafe { $detour.original()(a, b) * 10 }
+            unsafe { $detour.original().unwrap()(a, b) * 10 }
         }
     };
 }
@@ -175,6 +233,35 @@ fn suspend_and_relocate_under_load() {
     assert!(
         outcome.original > 0 && outcome.detoured > 0,
         "both the original and the detour ran"
+    );
+}
+
+static CONTEXT_EXCEPTION: ContextHook = ContextHook::new();
+static CONTEXT_SUSPEND: ContextHook = ContextHook::new();
+
+#[test]
+fn context_hook_under_exception_gate() {
+    let outcome = stress_context(
+        sidestep_stress_context_exception as Binary,
+        &CONTEXT_EXCEPTION,
+        &ExceptionGate::new(),
+    );
+    assert!(
+        outcome.original > 0 && outcome.detoured > 0,
+        "both the original and the hook ran"
+    );
+}
+
+#[test]
+fn context_hook_under_suspend_and_relocate() {
+    let outcome = stress_context(
+        sidestep_stress_context_suspend as Binary,
+        &CONTEXT_SUSPEND,
+        &SuspendAndRelocate::all_threads(),
+    );
+    assert!(
+        outcome.original > 0 && outcome.detoured > 0,
+        "both the original and the hook ran"
     );
 }
 
@@ -219,7 +306,7 @@ fn spin_gate_refuses_a_one_byte_first_instruction() {
     plan.commit(&ExceptionGate::new()).unwrap();
     assert!(SPIN_ON_SHORT.is_installed());
     let mut transaction = hooks().transaction();
-    transaction.remove(&SPIN_ON_SHORT);
+    transaction.remove(&SPIN_ON_SHORT).unwrap();
     transaction.prepare().unwrap().commit(&ExceptionGate::new()).unwrap();
 }
 
@@ -228,7 +315,7 @@ type WithCallee = unsafe extern "C" fn(i32, i32, unsafe extern "C" fn()) -> i32;
 static INNER_CALL: Detour<WithCallee> = Detour::new();
 unsafe extern "C" fn inner_call_detour(a: i32, b: i32, callee: unsafe extern "C" fn()) -> i32 {
     // SAFETY: as in `detour_times_ten`.
-    unsafe { INNER_CALL.original()(a, b, callee) + 1 }
+    unsafe { INNER_CALL.original().unwrap()(a, b, callee) + 1 }
 }
 
 #[test]
@@ -255,7 +342,7 @@ fn refuses_an_inner_call_unless_allowed() {
     // SAFETY: as above.
     assert_eq!(unsafe { black_box(target)(2, 3, callee) }, 6);
     let mut transaction = hooks().transaction();
-    transaction.remove(&INNER_CALL);
+    transaction.remove(&INNER_CALL).unwrap();
     transaction
         .prepare()
         .unwrap()
