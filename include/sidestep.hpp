@@ -241,6 +241,12 @@ public:
         raw_.flags |= SIDESTEP_INSTALL_ALLOW_INNER_CALLS;
         return *this;
     }
+    // Accepts a target whose function's branches could not all be followed, such as JIT code.
+    // Use it only when you know that no code jumps into the overwritten bytes.
+    install_options& allow_unchecked_branches() noexcept {
+        raw_.flags |= SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES;
+        return *this;
+    }
     const sidestep_install_options& raw() const noexcept { return raw_; }
 
 private:
@@ -268,6 +274,11 @@ public:
     // See install_options::allow_inner_calls.
     context_hook_options& allow_inner_calls() noexcept {
         raw_.flags |= SIDESTEP_INSTALL_ALLOW_INNER_CALLS;
+        return *this;
+    }
+    // See install_options::allow_unchecked_branches.
+    context_hook_options& allow_unchecked_branches() noexcept {
+        raw_.flags |= SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES;
         return *this;
     }
     // Leaves the vector registers out of the saved state, which makes each call cheaper.

@@ -145,6 +145,12 @@ pub trait SystemCalls {
 
     /// Gives the rest of the calling thread's time slice to other threads.
     fn yield_now(&self);
+
+    /// Whether any method of this strategy may run code in `range`, such as the system-call stubs it calls.
+    ///
+    /// Spin gates refuse to gate such code: the committing thread would spin on its own gate and never remove it.
+    /// When unsure, answer `true`.
+    fn runs_code_in(&self, range: AddressRange) -> bool;
 }
 
 /// Reads up to `len` bytes at `address`, stopping at the first byte that is not committed and readable.

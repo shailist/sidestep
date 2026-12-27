@@ -41,5 +41,8 @@ pub use imp::ntdll::NtdllExports;
 pub use imp::unwind::ImageUnwindTables;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use imp::protocol::{
-    exception::ExceptionGate, gate::SpinGate, suspend::SuspendAndRelocate, threads::ThreadSelection,
+    exception::{ExceptionGate, exception_dispatch_code},
+    gate::SpinGate,
+    suspend::SuspendAndRelocate,
+    threads::ThreadSelection,
 };

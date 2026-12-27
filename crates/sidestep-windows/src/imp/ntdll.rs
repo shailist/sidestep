@@ -132,8 +132,23 @@ macro_rules! ntdll_functions {
                     },)*
                 })
             }
+
+            /// Whether calling any of the functions may run code in `range`.
+            fn run_code_in(&self, range: AddressRange) -> bool {
+                false $(|| stub_range(self.$field as usize as u64).is_none_or(|stub| stub.overlaps(&range)))*
+            }
         }
     };
+}
+
+/// The code a call to an ntdll system-call stub at `address` runs.
+///
+/// Every stub sidestep calls is a system-call stub, which runs only its own 32-byte slot:
+/// on Windows 11 the slot holds `mov r10, rcx`, `mov eax, number`, a test for the `int 2e` path,
+/// `syscall`, `ret`, `int 2e`, `ret` and a `nop` up to the next stub.
+fn stub_range(address: u64) -> Option<AddressRange> {
+    const STUB_LEN: u64 = 32;
+    AddressRange::with_len(address, STUB_LEN)
 }
 
 ntdll_functions! {
@@ -444,6 +459,10 @@ impl SystemCalls for NtdllExports {
     fn yield_now(&self) {
         // SAFETY: NtYieldExecution takes no arguments.
         unsafe { (self.functions.yield_execution)() };
+    }
+
+    fn runs_code_in(&self, range: AddressRange) -> bool {
+        self.functions.run_code_in(range)
     }
 }
 

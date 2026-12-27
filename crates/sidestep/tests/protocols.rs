@@ -9,7 +9,7 @@
 use core::hint::black_box;
 use sidestep::{
     Absolute14, ContextHook, ContextHooks, Detour, ErrorKind, ExceptionGate, IndirectSlot, InstallOptions, NearPool,
-    NtdllExports, SHORT_JUMP_TO_PADDING, Sidestep, SpinGate, SuspendAndRelocate, ThreadSafety, Transaction,
+    NtdllExports, ShortJumpToPadding, Sidestep, SpinGate, SuspendAndRelocate, ThreadSafety, Transaction,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -428,7 +428,7 @@ fn exception_gate_on_a_two_byte_first_instruction_under_load() {
 /// Uses `ShortJumpToPadding` with the int3 bytes just before `target`.
 fn padding_before(target: Binary) -> impl Fn(&mut InstallOptions) {
     move |options: &mut InstallOptions| {
-        options.patch_shape(&SHORT_JUMP_TO_PADDING);
+        options.patch_shape(&ShortJumpToPadding);
         // SAFETY: the targets with padding have eight int3 bytes before them, which no code runs.
         unsafe { options.patch_shape_address(target as usize as u64 - 5) };
     }

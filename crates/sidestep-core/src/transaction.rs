@@ -1,13 +1,16 @@
 //! The shared instance, transactions, plans and commits.
 
-use crate::arch::{Architecture, ContextEntryRequest, HookCode, JumpTarget, PatchBytes, PatchShape, ShapeRequest};
+use crate::arch::{
+    Architecture, ContextEntryRequest, FunctionTable, HookCode, JumpTarget, PatchBytes, PatchShape, ShapeRequest,
+};
+use crate::branches::check_branches;
 use crate::context::{ContextFunction, ContextHook};
 use crate::detour::{Detour, ExtraRecord, HookRecord, HookSlot};
 use crate::fallible;
 use crate::function::Function;
 use crate::memory::{Memory, MemoryRequest};
 use crate::os::{SystemCalls, read_memory};
-use crate::patch::{PatchWrite, ThreadMove, ThreadSafety};
+use crate::patch::{CheckContext, PatchWrite, ThreadMove, ThreadSafety};
 use crate::{AddressRange, Displacement, Error, ErrorKind, Result};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -27,28 +30,54 @@ pub(crate) mod sealed {
     }
 }
 
-/// The state that every transaction shares: the architecture, the system-call strategy and the memory strategy.
+/// The state that every transaction shares: the architecture, the function table,
+/// the system-call strategy and the memory strategy.
 ///
 /// Create one and keep it for as long as hooks are installed, normally in a `static`.
 /// Dropping it while hooks are installed leaves their memory allocated.
 pub struct Sidestep {
     architecture: &'static dyn Architecture,
+    functions: &'static dyn FunctionTable,
     system: Box<dyn SystemCalls + Send + Sync>,
     memory: Box<dyn Memory>,
 }
 
 impl Sidestep {
     /// Creates an instance from its strategies.
+    ///
+    /// `functions` tells where functions are:
+    /// planning uses it to check the branches of each target's function and to find padding.
     pub fn new(
         architecture: &'static dyn Architecture,
+        functions: &'static dyn FunctionTable,
         system: impl SystemCalls + Send + Sync + 'static,
         memory: impl Memory + 'static,
     ) -> Result<Self> {
         Ok(Sidestep {
             architecture,
+            functions,
             system: fallible::boxed(system)?,
             memory: fallible::boxed(memory)?,
         })
+    }
+
+    /// The architecture.
+    pub fn architecture(&self) -> &'static dyn Architecture {
+        self.architecture
+    }
+
+    /// The function table.
+    pub fn functions(&self) -> &'static dyn FunctionTable {
+        self.functions
+    }
+
+    /// What a protocol's [`ThreadSafety::check`] receives for this instance.
+    pub fn check_context(&self) -> CheckContext<'_> {
+        CheckContext {
+            architecture: self.architecture,
+            system: self.system(),
+            functions: self.functions,
+        }
     }
 
     /// Starts an empty transaction.
@@ -93,6 +122,7 @@ pub struct InstallOptions {
     patch_shape_address: Option<u64>,
     max_jumps_followed: usize,
     allow_inner_calls: bool,
+    allow_unchecked_branches: bool,
     /// Where the commit also stores the trampoline's address, or 0.
     original_location: usize,
 }
@@ -104,6 +134,7 @@ impl InstallOptions {
             patch_shape_address: None,
             max_jumps_followed,
             allow_inner_calls: false,
+            allow_unchecked_branches: false,
             original_location: 0,
         }
     }
@@ -143,6 +174,19 @@ impl InstallOptions {
     /// Use this only when no thread can be inside the callee during the commit.
     pub fn allow_inner_calls(&mut self) -> &mut Self {
         self.allow_inner_calls = true;
+        self
+    }
+
+    /// Accepts a target whose function's branches could not all be followed.
+    ///
+    /// Planning walks the code of the target's function and refuses the target with [`ErrorKind::BranchIntoPatch`]
+    /// if a branch lands inside the bytes the patch overwrites.
+    /// When the function table cannot bound the function, as for JIT code,
+    /// or the walk meets a jump it cannot follow or bytes it cannot decode,
+    /// planning refuses the target with [`ErrorKind::UncheckedBranches`] by default.
+    /// Use this only when you know that no code jumps into the overwritten bytes.
+    pub fn allow_unchecked_branches(&mut self) -> &mut Self {
+        self.allow_unchecked_branches = true;
         self
     }
 
@@ -202,6 +246,13 @@ impl ContextHookOptions {
     /// see [`InstallOptions::allow_inner_calls`].
     pub fn allow_inner_calls(&mut self) -> &mut Self {
         self.common.allow_inner_calls();
+        self
+    }
+
+    /// Accepts a target whose function's branches could not all be followed;
+    /// see [`InstallOptions::allow_unchecked_branches`].
+    pub fn allow_unchecked_branches(&mut self) -> &mut Self {
+        self.common.allow_unchecked_branches();
         self
     }
 
@@ -404,6 +455,12 @@ impl<'s> Plan<'s> {
     // The error is large because it can carry the plan back, and it is returned at most once per commit.
     #[allow(clippy::result_large_err)]
     pub fn commit(self, protocol: &dyn ThreadSafety) -> core::result::Result<(), CommitError<'s>> {
+        if let Err(error) = protocol.check(&self.sidestep.check_context(), &self.writes) {
+            return Err(CommitError {
+                error,
+                plan: Some(self),
+            });
+        }
         if let Err(error) = self.claim_slots() {
             return Err(CommitError {
                 error,
@@ -590,6 +647,7 @@ fn plan_install(
         target,
         address: options.patch_shape_address,
         system,
+        functions: sidestep.functions,
     })?;
     let code = read_memory(system, target, CODE_READ_LEN)?;
     let analysis = architecture.analyze(&code, target, shape_plan.patch_len)?;
@@ -598,6 +656,14 @@ fn plan_install(
     {
         return Err(Error::new(ErrorKind::InnerCall).at(call));
     }
+    check_branches(
+        architecture,
+        system,
+        sidestep.functions,
+        target,
+        analysis.len,
+        options.allow_unchecked_branches,
+    )?;
 
     let window = restrict_to_references(shape_plan.memory_window, &analysis.references)
         .ok_or(Error::new(ErrorKind::OutOfRange).at(target).in_strategy(shape.name()))?;

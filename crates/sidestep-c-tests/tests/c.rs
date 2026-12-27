@@ -78,6 +78,9 @@ unsafe extern "C" {
     fn sidestep_c_test_vector_registers(target: Unary, site: *const c_void) -> i32;
     fn sidestep_c_test_context_accessors() -> i32;
     fn sidestep_c_test_patch_shapes(padded: Binary, through_switch: Binary) -> i32;
+    fn sidestep_c_test_checks(target: Binary, committed_by_spin_gate: *const c_void) -> i32;
+    fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
 }
 
 /// The C tests share one instance, which the first test to run creates.
@@ -123,4 +126,18 @@ fn patch_shapes() {
     // SAFETY: the targets are this file's assembly functions, which only this test hooks,
     // and the 5 bytes before `sidestep_c_padded` are int3 padding.
     run(|| unsafe { sidestep_c_test_patch_shapes(sidestep_c_padded, sidestep_c_through_switch) });
+}
+
+#[test]
+fn checks() {
+    // SAFETY: both names are NUL-terminated, and ntdll is loaded in every process.
+    let get_context = unsafe {
+        GetProcAddress(
+            GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
+            c"NtGetContextThread".as_ptr().cast(),
+        )
+    };
+    assert!(!get_context.is_null());
+    // SAFETY: the test plans hooks but commits none, so neither target is patched.
+    run(|| unsafe { sidestep_c_test_checks(sidestep_c_add_unhooked, get_context) });
 }

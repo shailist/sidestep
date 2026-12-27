@@ -43,6 +43,9 @@ pub const SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED: u32 = 2;
 /// Context hooks only: leave the vector registers out of the saved state.
 /// Use it only if the callback, and everything it calls, leaves every vector register unchanged.
 pub const SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS: u32 = 4;
+/// Accept a target whose function's branches could not all be followed, such as JIT code.
+/// Use it only when you know that no code jumps into the overwritten bytes.
+pub const SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES: u32 = 8;
 
 /// Options for `sidestep_install_detour`.
 #[repr(C)]
@@ -50,7 +53,8 @@ pub const SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS: u32 = 4;
 pub struct sidestep_install_options {
     /// `sizeof(sidestep_install_options)`.
     pub size: u32,
-    /// `SIDESTEP_INSTALL_ALLOW_INNER_CALLS` and `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`.
+    /// `SIDESTEP_INSTALL_ALLOW_INNER_CALLS`, `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`
+    /// and `SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES`.
     pub flags: u32,
     /// The shape of the patch.
     pub patch_shape: sidestep_patch_shape,
@@ -70,8 +74,8 @@ pub struct sidestep_install_options {
 pub struct sidestep_context_hook_options {
     /// `sizeof(sidestep_context_hook_options)`.
     pub size: u32,
-    /// `SIDESTEP_INSTALL_ALLOW_INNER_CALLS`, `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`
-    /// and `SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS`.
+    /// `SIDESTEP_INSTALL_ALLOW_INNER_CALLS`, `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`,
+    /// `SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS` and `SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES`.
     pub flags: u32,
     /// The shape of the patch.
     pub patch_shape: sidestep_patch_shape,

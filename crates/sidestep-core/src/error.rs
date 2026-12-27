@@ -39,6 +39,14 @@ pub enum ErrorKind {
     InnerCall,
     /// A patch shape that jumps through padding found no padding it could use near the target.
     NoPadding,
+    /// A branch in the target's function lands inside the bytes the patch overwrites.
+    BranchIntoPatch,
+    /// The branches of the target's function could not all be followed, so a branch might land inside the patch.
+    UncheckedBranches,
+    /// The system runs the target while it dispatches an exception, so an exception gate there would fault again.
+    ExceptionDispatch,
+    /// The commit itself runs the target while the protocol has it gated.
+    UsedByCommit,
 }
 
 impl ErrorKind {
@@ -60,6 +68,10 @@ impl ErrorKind {
             ErrorKind::PartiallyApplied => "commit failed and could not restore what it wrote",
             ErrorKind::InnerCall => "a call inside the overwritten bytes would return into the patch",
             ErrorKind::NoPadding => "no usable padding near the target",
+            ErrorKind::BranchIntoPatch => "a branch in the function lands inside the overwritten bytes",
+            ErrorKind::UncheckedBranches => "the function's branches could not all be followed",
+            ErrorKind::ExceptionDispatch => "the system runs the target while dispatching exceptions",
+            ErrorKind::UsedByCommit => "the commit runs the target while it is gated",
         }
     }
 }

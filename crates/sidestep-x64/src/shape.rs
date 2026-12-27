@@ -1,7 +1,7 @@
 //! The built-in x64 patch shapes.
 
 use crate::decode::decode;
-use sidestep_core::arch::{ExtraArea, FunctionTable, HookCode, PatchBytes, PatchShape, ShapePlan, ShapeRequest};
+use sidestep_core::arch::{ExtraArea, HookCode, PatchBytes, PatchShape, ShapePlan, ShapeRequest};
 use sidestep_core::os::read_memory;
 use sidestep_core::{AddressRange, Displacement, Error, ErrorKind, Result};
 
@@ -174,7 +174,7 @@ impl PatchShape for IndirectSlot {
 /// It suits targets whose first instruction is short.
 /// The padding is the address from `patch_shape_address` if there is one.
 /// Otherwise the shape looks for it in the gap between the target and the end of the nearest function before it,
-/// as its [`FunctionTable`] reports that end.
+/// as the instance's function table reports that end.
 /// The gap qualifies only if it decodes, from that end, as whole `int3` and `nop` instructions
 /// and holds at least 5 bytes; the shape then uses its last 5 bytes.
 /// Decoding from a function's end means that every byte in the gap belongs to a padding instruction
@@ -182,10 +182,8 @@ impl PatchShape for IndirectSlot {
 /// A target in the middle of a function the table describes has no such gap.
 ///
 /// The commit writes the padding jump before the short jump can lead there, and removal restores the padding.
-#[derive(Clone, Copy)]
-pub struct ShortJumpToPadding {
-    functions: Option<&'static dyn FunctionTable>,
-}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShortJumpToPadding;
 
 impl ShortJumpToPadding {
     const LEN: usize = 2;
@@ -193,16 +191,10 @@ impl ShortJumpToPadding {
     /// The longest gap the search reads; a longer one is not padding between two functions.
     const MAX_GAP: u64 = 4096;
 
-    /// A shape that searches for padding with `functions`, or that needs an address for it if `functions` is `None`.
-    pub const fn new(functions: Option<&'static dyn FunctionTable>) -> Self {
-        ShortJumpToPadding { functions }
-    }
-
     fn find_padding(&self, request: &ShapeRequest<'_>) -> Result<u64> {
         let target = request.target;
         let no_padding = || Error::new(ErrorKind::NoPadding).at(target).in_strategy(self.name());
-        let functions = self.functions.ok_or_else(no_padding)?;
-        let around = functions.around(request.system, target)?;
+        let around = request.functions.around(request.system, target)?;
         if around.containing.is_some_and(|function| function.start != target) {
             return Err(no_padding());
         }
@@ -216,14 +208,6 @@ impl ShortJumpToPadding {
             return Err(no_padding());
         }
         Ok(target.wrapping_sub(Self::PADDING_LEN as u64))
-    }
-}
-
-impl core::fmt::Debug for ShortJumpToPadding {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ShortJumpToPadding")
-            .field("functions", &self.functions.map(|functions| functions.name()))
-            .finish()
     }
 }
 
@@ -294,7 +278,7 @@ pub fn is_padding(code: &[u8], address: u64) -> bool {
 ///
 /// The `nop` forms are `90` without prefixes, `66 90`, and `0F 1F /0` with any number of `66` and `2E` prefixes,
 /// which are the forms compilers emit for padding.
-fn padding_instruction_len(code: &[u8], address: u64) -> Option<usize> {
+pub(crate) fn padding_instruction_len(code: &[u8], address: u64) -> Option<usize> {
     match code {
         [0xCC, ..] | [0x90, ..] => Some(1),
         [0x66, 0x90, ..] => Some(2),
@@ -314,7 +298,7 @@ fn padding_instruction_len(code: &[u8], address: u64) -> Option<usize> {
 mod tests {
     use super::*;
     use alloc::boxed::Box;
-    use sidestep_core::arch::FunctionsAround;
+    use sidestep_core::arch::{FunctionTable, FunctionsAround};
     use sidestep_core::os::{Region, RegionState, SystemCalls};
 
     /// Answers queries for the test's own buffers; nothing else is called.
@@ -379,13 +363,21 @@ mod tests {
             0
         }
         fn yield_now(&self) {}
+        fn runs_code_in(&self, _: AddressRange) -> bool {
+            false
+        }
     }
 
     fn request(target: u64, address: Option<u64>) -> ShapeRequest<'static> {
+        request_with(target, address, &Table::NONE)
+    }
+
+    fn request_with(target: u64, address: Option<u64>, functions: &'static dyn FunctionTable) -> ShapeRequest<'static> {
         ShapeRequest {
             target,
             address,
             system: &Memory,
+            functions,
         }
     }
 
@@ -459,7 +451,7 @@ mod tests {
 
     #[test]
     fn short_jump_reaches_given_padding_within_a_byte_and_jumps_on_to_the_stub() {
-        let shape = ShortJumpToPadding::new(None);
+        let shape = ShortJumpToPadding;
         let (patch, extra) = encode(&shape, 0x1000, Some(0x0FFB), HOOK);
         // jmp -7 lands on 0x0FFB, five bytes before the target.
         assert_eq!(patch.as_slice(), &[0xEB, 0xF9]);
@@ -478,8 +470,15 @@ mod tests {
 
     /// A function table that reports the same functions around every address.
     struct Table {
-        previous_end: u64,
+        previous_end: Option<u64>,
         containing: Option<AddressRange>,
+    }
+
+    impl Table {
+        const NONE: Table = Table {
+            previous_end: None,
+            containing: None,
+        };
     }
 
     impl FunctionTable for Table {
@@ -489,8 +488,12 @@ mod tests {
         fn around(&self, _: &dyn SystemCalls, _: u64) -> Result<FunctionsAround> {
             Ok(FunctionsAround {
                 containing: self.containing,
-                previous_end: Some(self.previous_end),
+                previous_end: self.previous_end,
+                next_start: None,
             })
+        }
+        fn parts(&self, _: &dyn SystemCalls, part: AddressRange) -> Result<alloc::vec::Vec<AddressRange>> {
+            Ok(alloc::vec![part])
         }
     }
 
@@ -498,10 +501,10 @@ mod tests {
         let start = code.as_ptr() as u64;
         let target = start + gap as u64;
         let table: &'static Table = Box::leak(Box::new(Table {
-            previous_end: start,
+            previous_end: Some(start),
             containing,
         }));
-        ShortJumpToPadding::new(Some(table)).plan(&request(target, None))
+        ShortJumpToPadding.plan(&request_with(target, None, table))
     }
 
     #[test]

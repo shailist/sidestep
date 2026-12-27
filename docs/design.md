@@ -83,8 +83,7 @@ Step 4 happens in `commit()`.
    The caller can turn this off or bound the number of jumps followed, and the plan records the chain it followed.
    Following a chain is a generic step: it handles code that another hook already redirected and import thunks that are plain jumps, in the same way.
 2. **Plan.** Decode the instructions at the target, ask the patch-shape strategy for a patch, and work out how the instructions the patch overwrites are rewritten to run from the trampoline.
-   Optionally, check the function's bounds from its unwind data (`.pdata`) and refuse the plan if any branch in the function lands inside the overwritten bytes.
-   This check is planned for a later step (Q51).
+   Then walk the code of the target's function, and refuse the plan if a branch in it lands inside the overwritten bytes (see Checking a Target's Branches).
 3. **Prepare.** Ask the memory strategy for memory near the target, build the stub and the trampoline in it, and allocate everything the commit window will need (see Critical Paths).
    The result is a plan the caller can inspect: the patch shape and bytes, the relocated instructions, the jump chain, and what the commit will do.
 4. **Commit.** Check that every target still holds the bytes the plan was made from, then write every patch under the transaction's thread-safety protocol.
@@ -174,7 +173,8 @@ The caller gives a shape its address with the install option `patch_shape_addres
 the C interface has the same field at the end of its option structures (Q50).
 Shapes stay stateless `&'static` values, and a shape that takes no address refuses one when the transaction is prepared.
 
-`ShortJumpToPadding` looks for padding with a function table, a strategy that answers where the functions around an address are (Q52).
+`ShortJumpToPadding` looks for padding with the instance's function table,
+a strategy that answers where the functions around an address are (Q52, Q65).
 `ImageUnwindTables` in `sidestep-windows`, the built-in table, reads the unwind table (`.pdata`) of the image that holds the target.
 Each entry's end is where a function's last instruction ends.
 The padding is the gap between the end of the nearest function before the target and the target itself (Q48).
@@ -197,6 +197,45 @@ so the protocols treat it as bytes no thread may be on while it is written; see 
 A patch shape may refuse a target, for example when no padding is in range.
 The plan then reports why, and the caller can try another shape.
 
+### Checking a Target's Branches
+
+A branch that lands inside the bytes a patch overwrites, other than on the target itself, runs a fragment of the patch each time it is taken.
+Planning therefore walks the code of the target's function,
+and refuses the plan with `BranchIntoPatch` when it finds such a branch (Q51, Q60).
+No option accepts it.
+
+The function is what the instance's function table bounds.
+For `ImageUnwindTables`, it is the unwind entry that holds the target, plus every entry chained to the same function:
+optimised builds move rarely run blocks into entries of their own, and such a block can jump back to the start of the function.
+A leaf function needs no unwind entry.
+When the target lies in a gap between two entries, its function is the code in the gap after the padding at its start,
+if the gap is shorter than 64 KB.
+The bounds of the image section that holds the target end the gaps before the first entry and after the last.
+
+The walk follows the code from the function's entry and from the target, through every branch, never byte by byte.
+Data placed among the code is therefore never decoded, and code that no path reaches is left out.
+A direct jump that leaves the function is a tail call: the walk notes it and does not follow it.
+`jmp [rip+x]` counts as a tail call through a pointer.
+Jump tables are read in the two forms MSVC emits for compiled `switch` statements:
+a bound check (`cmp`, then `ja` past the table or `jbe` to the table code),
+then `lea` of a base, a 32-bit load from the table, `add` and `jmp reg`.
+Only register copies, loads, stores, comparisons and conditional branches may come between them,
+and a table counts as unread if another branch lands between its bound check and its jump.
+The walk stops at what it cannot follow:
+another indirect jump, bytes that do not decode, or a target the function table cannot bound, such as JIT code.
+Planning then refuses the target with `UncheckedBranches`, unless the hook sets `allow_unchecked_branches` (Q61).
+
+On Windows 11 build 26300, the check ran on every exported function of three DLLs, with the bytes `Rel32` overwrites,
+in about 50 µs per function.
+The functions it refused for a branch loop back to their second or third byte, such as `RtlIsZeroMemory` and `StrCmpICA`;
+a `Rel32` patch there would crash on the second pass through the loop.
+
+| DLL | Exports | Too short for `Rel32` | Branch into the bytes | Not followed | Several unwind entries |
+|---|---|---|---|---|---|
+| ntdll | 2,513 | 45 | 2 | 0 | 112 |
+| kernelbase | 1,931 | 9 | 1 | 4 | 250 |
+| user32 | 1,044 | 8 | 0 | 1 | 51 |
+
 ### Thread Safety
 
 A thread-safety protocol decides how patches are written while other threads may be running the target.
@@ -208,6 +247,23 @@ Removal uses the same protocols in reverse.
 | `SuspendAndRelocate` | Suspends other threads until a full pass finds none left, moves any thread whose instruction pointer is inside overwritten bytes to the matching instruction in the trampoline, writes the patches, then resumes the threads. On removal, threads in the trampoline stay there, because it stays allocated, and a thread on a padding jump moves to the stub. | Suspends every other thread by default; the caller may name threads to suspend or to ignore. Touches every suspended thread's context. |
 | `SpinGate` | Atomically writes a 2-byte jump to itself (`EB FE`) at the target, so arriving threads loop there. Waits until it has seen every thread outside the rest of the overwritten bytes, writes those bytes, then atomically replaces the gate with the start of the patch. | Suspends nothing and raises no exceptions. Needs a first instruction of at least 2 bytes, whose first 2 bytes lie in one cache line. Gives up after a timeout (1 second by default) and removes the gates. |
 | `ExceptionGate` | The same steps as `SpinGate`, with a 1-byte `hlt` as the gate; a vectored exception handler sends threads that hit it to the trampoline. | Works on 1-byte first instructions, and gated threads do not spin. Needs a process-wide exception handler and a lock-free table of gates. Anti-cheat products may watch exceptions. |
+
+Before a commit writes anything, it asks the protocol to check the writes, and a refusal gives the plan back (Q66).
+`SpinGate` refuses to gate code that the system-call strategy runs, as `SystemCalls::runs_code_in` reports it (Q63):
+the committing thread calls that code while its gates are in place, and would spin on its own gate.
+For `NtdllExports`, that code is the 32-byte stub of each of the 14 ntdll functions it calls.
+`ExceptionGate` has no such problem, because its handler sends the committing thread to the trampoline.
+It refuses instead a target that ntdll runs while it dispatches an exception (Q62):
+a thread that one gate sends into the dispatcher would hit another gate before it reached the handler,
+again and again, until its stack ran out.
+On its first commit, it walks every function reachable from `KiUserExceptionDispatcher`
+through direct calls and jumps, and through the pointers that `[rip+x]` operands read, as they stand then.
+Those include the function Control Flow Guard checks indirect calls with.
+The set is larger than the code that runs before the vectored handlers,
+because it includes the structured exception handling that runs only when they all decline.
+On Windows 11 build 26300, it covers 218 of ntdll's 2,513 exported functions.
+Calls through registers are not followed, so the code other vectored handlers run is not covered.
+sidestep registers its own handler first, so another handler runs before it only if it registers later and also asks to be first.
 
 The models in `verification/tla` check the three coordinated protocols and the exception handler, and list what they assume.
 These findings shaped the code:
@@ -373,7 +429,7 @@ unsafe extern "system" fn my_create_file(name: PCWSTR, access: u32, /* ... */) -
 let hooks = sidestep::new(NtdllExports::resolve()?, NearPool::new())?;
 let mut tx = hooks.transaction();
 tx.install(&CREATE_FILE, create_file_w, my_create_file)?
-    .patch_shape(&SHORT_JUMP_TO_PADDING);
+    .patch_shape(&ShortJumpToPadding);
 static TAP: ContextHook = ContextHook::new();
 tx.install_context_hook(&TAP, tap_site, |ctx: &mut Context| {
     let text = ctx.rbx as *const u8;
@@ -424,7 +480,7 @@ It moves to C++20 only if C++20 turns out to give a clear advantage, such as con
 | Crate | Contents | Depends on |
 |---|---|---|
 | `sidestep-core` | Transactions, plans, strategy traits, the hook model and errors, plus the two built-in strategies that need nothing but the system-call strategy: `NearPool` and `PlainWrite`. No architecture or OS code. | `spin`, for locks that work without `std` |
-| `sidestep-x64` | Decoding, relocation, stub generation and the patch shapes for x64. | core; iced-x86 in tests |
+| `sidestep-x64` | Decoding, relocation, stub generation, the patch shapes and the code walker for x64. | core; iced-x86 in tests |
 | `sidestep-x64-generator` | Generates the x64 decoder's tables from iced-x86's instruction definitions, which it holds with their licence. Run by hand. | |
 | `sidestep-windows` | Memory, threads, system calls, the thread-safety protocols, and the function table read from images' unwind tables. | core |
 | `sidestep` | The public Rust crate: wires in the defaults for the current target. | all three above |
@@ -455,7 +511,12 @@ Testing covers what proofs cannot:
 - Differential testing of the decoder against iced-x86's decoder:
   random bytes, every legacy opcode and ModRM byte under 16 prefix combinations, random VEX, EVEX and XOP fields,
   and the code of system libraries.
-  Every instruction the decoder accepts must decode the same way in iced-x86.
+  Every instruction the decoder accepts must decode the same way in iced-x86,
+  down to the operand fields that the jump-table reader uses.
+- Tests of the checks: a loop into a function's first bytes, code without function bounds,
+  and each gate's refusal of a target it cannot gate.
+  A measurement, `cargo test --release -p sidestep --test checks -- --ignored --nocapture`,
+  runs the branch check on every exported function of ntdll, kernelbase and user32.
 
 - Differential testing of the relocator in the Unicorn CPU emulator: run each original instruction block and its relocated copy from many random register and memory states, and compare the results.
 - A corpus of real prologues (ntdll, kernel32, vcruntime, and large third-party programs) run through the planner.
@@ -473,11 +534,8 @@ Testing covers what proofs cannot:
 
 1. **Control Flow Guard.** Calling `original()` is an indirect call, which CFG checks in processes built with `/guard:cf`.
    Executable memory allocated without `PAGE_TARGETS_INVALID` is a valid call target by default; this needs a test in a CFG-enforced process.
-2. **Function-bounds check.** Should the `.pdata` check for branches into overwritten bytes be on by default?
-   It refuses more targets, but it catches a class of corruption that otherwise goes unnoticed.
-   A later step adds it, built on the function table (Q51).
-3. **Workspace details.** Rust edition (2024) and the minimum supported Rust version.
-4. **Faults a target raises itself.** Suppose the first instruction at a former gate's address raises a general-protection or privileged-instruction fault of its own,
+2. **Workspace details.** Rust edition (2024) and the minimum supported Rust version.
+3. **Faults a target raises itself.** Suppose the first instruction at a former gate's address raises a general-protection or privileged-instruction fault of its own,
    which the program expects to handle.
    The exception gate's handler re-runs that instruction instead of passing the fault on,
    so the thread loops until the table reuses the gate's entry.
@@ -533,6 +591,19 @@ Testing covers what proofs cannot:
 | Q48 | Without a given address, `ShortJumpToPadding` uses the gap between the end of the nearest function before the target, from the unwind table, and the target, if that gap decodes as `int3` and `nop` instructions and holds at least 5 bytes. Targets are still hooked by address; the function table recovers the function from it. |
 | Q49 | Removal restores the padding jump and a caller's pointer slot. The protocols treat them as bytes threads reach only through the patch at the target. |
 | Q50 | A shape's address is the install option `patch_shape_address`, a field in the C option structures. Shapes stay stateless. |
-| Q51 | A check that refuses targets whose function branches into the overwritten bytes comes in a later step. |
-| Q52 | A `FunctionTable` trait in the core; `ImageUnwindTables` in `sidestep-windows` implements it, and `ShortJumpToPadding` in `sidestep-x64` takes one. |
+| Q51 | A check that refuses targets whose function branches into the overwritten bytes comes in a later step. Built in step 10; see Q60 and Q61. |
+| Q52 | A `FunctionTable` trait in the core; `ImageUnwindTables` in `sidestep-windows` implements it, and `ShortJumpToPadding` in `sidestep-x64` takes one. Since Q65, the instance holds the table. |
+| Q54 | A page shows, for each Windows function, which patch shapes and protocols are safe. It lives in `tools/hook-safety/`, is generated into `docs/hook-safety.html`, and is published with GitHub Pages. |
+| Q55 | The page's verdicts come from the library's own planning and checks, which a Rust probe runs on each DLL build. |
+| Q56 | The page covers every x64 build of its DLLs, from Windows 10 1507 on, that Winbindex lists. |
+| Q57 | The page keeps a reader's own list of functions in the browser; no generated file holds one. |
+| Q58 | The library makes the checks the page needs itself (Q60 to Q63). |
+| Q59 | The page shows all twelve pairs of shape and protocol, grouped by protocol, and a reader can hide a protocol. |
+| Q60 | The branch check walks the target's unwind entry and every entry chained to the same function; for a target without one, the gap between its neighbours after the padding. A branch into the overwritten bytes always refuses the plan. |
+| Q61 | The walk reads MSVC's jump tables and treats `jmp [rip+x]` as a tail call. Another jump it cannot follow, bytes it cannot decode, or a target without function bounds refuse the plan, unless the hook sets `allow_unchecked_branches`. |
+| Q62 | `ExceptionGate` refuses targets in the functions reachable from `KiUserExceptionDispatcher` through direct calls and jumps and `[rip+x]` pointers, found on its first commit. |
+| Q63 | `SystemCalls::runs_code_in` reports the code the strategy runs, and `SpinGate` refuses to gate it. |
+| Q64 | The page's probe checks the padding `ShortJumpToPadding` picks against each build's symbols, and fails if a symbol lies inside it. |
+| Q65 | The function table belongs to the instance: `Sidestep::new` takes it and patch shapes receive it, so `ShortJumpToPadding` is stateless. |
+| Q66 | `ThreadSafety::check` runs before a commit writes anything, with the architecture, the system calls and the function table, and a refusal gives the plan back. `Architecture::walk` holds the code walker. |
 | Open question | Reading a running thread's registers with `NtGetContextThread` gives consistent instruction starts: 20,000 reads of a thread in a three-instruction loop all landed on one of its three instructions (Windows 11 build 26300). `SpinGate` and `ExceptionGate` depend on this. |

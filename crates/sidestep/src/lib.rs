@@ -47,10 +47,10 @@ extern crate alloc;
 
 use core::ffi::c_void;
 
-pub use sidestep_core::arch::{Architecture, FunctionTable, PatchShape};
+pub use sidestep_core::arch::{Architecture, EmptyFunctionTable, FunctionTable, PatchShape};
 pub use sidestep_core::memory::Memory;
 pub use sidestep_core::os::SystemCalls;
-pub use sidestep_core::patch::ThreadSafety;
+pub use sidestep_core::patch::{CheckContext, ThreadSafety};
 pub use sidestep_core::fallible;
 pub use sidestep_core::{
     CommitError, ContextFunction, ContextHook, ContextHookOptions, Detour, Error, ErrorKind, Function, Hook,
@@ -61,15 +61,19 @@ pub use sidestep_x64::{Absolute14, Context, IndirectSlot, Rel32, ShortJumpToPadd
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use sidestep_windows::{
     ExceptionGate, ImageUnwindTables, NtdllExports, PrivateHeap, SpinGate, SuspendAndRelocate, ThreadSelection,
+    exception_dispatch_code,
 };
 
-/// `ShortJumpToPadding` that searches for padding with the unwind tables of loaded images.
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub static SHORT_JUMP_TO_PADDING: ShortJumpToPadding = ShortJumpToPadding::new(Some(&ImageUnwindTables));
-
 /// Creates an instance for the current architecture, with the given system-call and memory strategies.
+///
+/// On Windows its function table is [`ImageUnwindTables`];
+/// elsewhere it is [`EmptyFunctionTable`], so every install needs `allow_unchecked_branches`.
 pub fn new(system: impl SystemCalls + Send + Sync + 'static, memory: impl Memory + 'static) -> Result<Sidestep> {
-    Sidestep::new(&X64, system, memory)
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let functions: &'static dyn FunctionTable = &ImageUnwindTables;
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let functions: &'static dyn FunctionTable = &EmptyFunctionTable;
+    Sidestep::new(&X64, functions, system, memory)
 }
 
 /// Installs context hooks whose callback is a closure.

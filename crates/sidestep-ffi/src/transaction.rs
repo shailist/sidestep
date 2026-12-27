@@ -10,7 +10,7 @@ use core::ffi::c_void;
 use core::time::Duration;
 use sidestep::{
     Absolute14, ContextFunction, Error, ErrorKind, ExceptionGate, IndirectSlot, NearPool, NtdllExports, PatchShape,
-    Plan, PlainWrite, Rel32, SHORT_JUMP_TO_PADDING,
+    Plan, PlainWrite, Rel32, ShortJumpToPadding,
     Result, Sidestep, SpinGate, SuspendAndRelocate, ThreadSafety, Transaction, fallible,
 };
 
@@ -153,7 +153,7 @@ fn patch_shape(shape: sidestep_patch_shape) -> Result<Option<&'static dyn PatchS
     match shape {
         SIDESTEP_PATCH_SHAPE_DEFAULT => Ok(None),
         SIDESTEP_PATCH_SHAPE_REL32 => Ok(Some(&REL32)),
-        SIDESTEP_PATCH_SHAPE_SHORT_JUMP_TO_PADDING => Ok(Some(&SHORT_JUMP_TO_PADDING)),
+        SIDESTEP_PATCH_SHAPE_SHORT_JUMP_TO_PADDING => Ok(Some(&ShortJumpToPadding)),
         SIDESTEP_PATCH_SHAPE_ABSOLUTE14 => Ok(Some(&ABSOLUTE14)),
         SIDESTEP_PATCH_SHAPE_INDIRECT_SLOT => Ok(Some(&INDIRECT_SLOT)),
         _ => Err(invalid_argument()),
@@ -205,7 +205,9 @@ unsafe fn install_detour(
     // Everything is checked before the install is added, so a rejected call leaves the transaction unchanged.
     // SAFETY: forwarded from the caller.
     let options = unsafe { options::read(options) }?;
-    let known = SIDESTEP_INSTALL_ALLOW_INNER_CALLS | SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED;
+    let known = SIDESTEP_INSTALL_ALLOW_INNER_CALLS
+        | SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED
+        | SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES;
     if options.flags & !known != 0 || !original.is_aligned() || function.is_null() {
         return Err(invalid_argument());
     }
@@ -229,6 +231,9 @@ unsafe fn install_detour(
     }
     if options.flags & SIDESTEP_INSTALL_ALLOW_INNER_CALLS != 0 {
         installed.allow_inner_calls();
+    }
+    if options.flags & SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES != 0 {
+        installed.allow_unchecked_branches();
     }
     // SAFETY: the caller guarantees `original` is null or valid, aligned and unshared until the plan is done.
     unsafe { installed.also_store_original_at(original) };
@@ -307,7 +312,8 @@ unsafe fn install_context_hook(
     };
     let known = SIDESTEP_INSTALL_ALLOW_INNER_CALLS
         | SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED
-        | SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS;
+        | SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS
+        | SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES;
     if options.flags & !known != 0 {
         return Err(invalid_argument());
     }
@@ -339,6 +345,9 @@ unsafe fn install_context_hook(
     }
     if options.flags & SIDESTEP_INSTALL_ALLOW_INNER_CALLS != 0 {
         installed.allow_inner_calls();
+    }
+    if options.flags & SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES != 0 {
+        installed.allow_unchecked_branches();
     }
     if options.flags & SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS != 0 {
         installed.without_vector_registers();

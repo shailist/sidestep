@@ -7,16 +7,19 @@
 //! A thread can therefore reach the handler at any time, even after the commit that gated it,
 //! and even after this module is gone.
 
-use super::gate::{DEFAULT_TIMEOUT, GateEvents, gated_write};
+use super::gate::{DEFAULT_TIMEOUT, GateEvents, check_gates, gated_write, range};
 use crate::imp::{pe::find_export, peb::find_module};
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use sidestep_core::near::find_free_block;
 use sidestep_core::once::Once;
-use sidestep_core::os::{Protection, SystemCalls};
-use sidestep_core::patch::{PatchWrite, ThreadMove, ThreadSafety};
-use sidestep_core::{AddressRange, Displacement, Error, ErrorKind, Result};
+use sidestep_core::arch::WalkRequest;
+use sidestep_core::branches::function_code;
+use sidestep_core::os::{Protection, SystemCalls, read_memory};
+use sidestep_core::patch::{CheckContext, PatchWrite, ThreadMove, ThreadSafety};
+use sidestep_core::{AddressRange, Displacement, Error, ErrorKind, Result, fallible, sort};
 
 /// `hlt`: privileged, so it faults in user mode, and debuggers do not stop on it by default.
 const GATE_BYTE: u8 = 0xF4;
@@ -68,11 +71,95 @@ impl ThreadSafety for ExceptionGate {
         "ExceptionGate"
     }
 
+    /// Also refuses to gate code that ntdll runs while it dispatches an exception (see [`exception_dispatch_code`]):
+    /// a thread sent there by a gate would hit a gate again before it reached the handler,
+    /// and again, until its stack ran out.
+    fn check(&self, context: &CheckContext<'_>, writes: &[PatchWrite]) -> Result<()> {
+        let fail = |kind: ErrorKind| Error::new(kind).in_strategy(self.name());
+        check_gates(writes, 1).map_err(|error| error.in_strategy(self.name()))?;
+        let code = DISPATCH_CODE.get_or_try_init(|| {
+            // SAFETY: ntdll is never unloaded; commits run after initialisation, when the module list is stable.
+            let ntdll = unsafe { find_module("ntdll.dll") }.ok_or(fail(ErrorKind::Unsupported))?;
+            exception_dispatch_code(context, ntdll)
+        })?;
+        for write in writes.iter().filter(|write| write.is_entered_directly()) {
+            let written = range(write);
+            if code.iter().any(|dispatch| dispatch.overlaps(&written)) {
+                return Err(fail(ErrorKind::ExceptionDispatch).at(write.address));
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn apply(&self, system: &dyn SystemCalls, writes: &[PatchWrite], _moves: &[ThreadMove]) -> Result<()> {
         // SAFETY: forwarded from the caller.
         unsafe { gated_write(system, writes, &[GATE_BYTE], self.timeout, &GateTable) }
             .map_err(|error| error.in_strategy(self.name()))
     }
+}
+
+/// The code ntdll runs while it dispatches an exception,
+/// found on the first check and kept, because ntdll is never unloaded.
+static DISPATCH_CODE: Once<Vec<AddressRange>> = Once::new();
+
+/// The most functions [`exception_dispatch_code`] walks before it gives up.
+const MAX_DISPATCH_FUNCTIONS: usize = 4096;
+
+/// The ranges of every function that may run while the ntdll at `ntdll` dispatches an exception and resumes the thread.
+///
+/// They are the functions reachable from `KiUserExceptionDispatcher`, the entry point the kernel sends exceptions to,
+/// through direct calls and jumps, and through the pointers that `[rip+x]` operands read, as those pointers stand now.
+/// That includes the function Control Flow Guard checks indirect calls with.
+/// It is more than the code that runs before the vectored handlers,
+/// because it includes the structured exception handling that runs only when they all decline.
+/// Calls through registers are not followed, so the functions other vectored handlers call are not included.
+/// A function the function table cannot bound counts as its first byte.
+pub fn exception_dispatch_code(context: &CheckContext<'_>, ntdll: u64) -> Result<Vec<AddressRange>> {
+    // SAFETY: the caller passes the base of a loaded ntdll image, which stays loaded.
+    let dispatcher = unsafe { find_export(ntdll, "KiUserExceptionDispatcher") }
+        .ok_or(Error::new(ErrorKind::Unsupported).in_strategy("ExceptionGate"))?;
+    let mut ranges: Vec<AddressRange> = Vec::new();
+    let mut walked: Vec<u64> = Vec::new();
+    let mut worklist: Vec<u64> = Vec::new();
+    fallible::push(&mut worklist, dispatcher)?;
+    while let Some(function) = worklist.pop() {
+        if function == 0 || walked.contains(&function) || ranges.iter().any(|range| range.contains(function)) {
+            continue;
+        }
+        if walked.len() >= MAX_DISPATCH_FUNCTIONS {
+            return Err(Error::new(ErrorKind::Unsupported).in_strategy("ExceptionGate"));
+        }
+        fallible::push(&mut walked, function)?;
+        let Some(code) = function_code(context.architecture, context.system, context.functions, function)? else {
+            if let Some(first_byte) = AddressRange::with_len(function, 1) {
+                fallible::push(&mut ranges, first_byte)?;
+            }
+            continue;
+        };
+        let walk = context.architecture.walk(
+            context.system,
+            &WalkRequest {
+                ranges: &code.ranges,
+                entries: &code.entries,
+            },
+        )?;
+        for range in code.ranges {
+            fallible::push(&mut ranges, range)?;
+        }
+        for callee in walk.callees {
+            fallible::push(&mut worklist, callee)?;
+        }
+        for pointer in walk.callee_pointers {
+            let Ok(bytes) = read_memory(context.system, pointer, 8) else {
+                continue;
+            };
+            if let Ok(bytes) = <[u8; 8]>::try_from(bytes.as_slice()) {
+                fallible::push(&mut worklist, u64::from_le_bytes(bytes))?;
+            }
+        }
+    }
+    sort::sort_by_key(&mut ranges, |range| range.start);
+    Ok(ranges)
 }
 
 /// One gate the handler knows about.

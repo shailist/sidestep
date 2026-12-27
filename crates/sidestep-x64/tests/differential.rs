@@ -1,7 +1,8 @@
 //! Compares sidestep's decoder with iced's on random bytes and on the code of system libraries.
 //!
 //! Every instruction sidestep accepts must decode the same way in iced:
-//! valid, with the same length, flow control, branch target, RIP-relative address and `lea` destination.
+//! valid, with the same length, flow control, branch target, RIP-relative address and `lea` destination,
+//! and, for legacy instructions, the same memory displacement, base, index, scale and immediate.
 //! sidestep may reject instructions iced accepts; the tests report how many.
 //!
 //! `SIDESTEP_DIFFERENTIAL_ITERATIONS` sets the number of random instructions per test (default 200,000),
@@ -152,6 +153,70 @@ fn difference(ours: &Instruction, iced: &Iced, bytes: &[u8]) -> Option<String> {
     let iced_jumps_through_memory = matches!(iced.code(), Code::Jmp_rm16 | Code::Jmp_rm32 | Code::Jmp_rm64);
     if ours.jumps_through_memory() != iced_jumps_through_memory {
         return Some(format!("jump through memory {}", ours.jumps_through_memory()));
+    }
+    ours.legacy().and_then(|operands| legacy_difference(&operands, iced))
+}
+
+/// The number of a general-purpose register, 0 (`rax`) to 15 (`r15`), whatever its size.
+fn register_number(register: Register) -> Option<u8> {
+    let full = register.full_register();
+    (full >= Register::RAX && full <= Register::R15).then(|| full as u8 - Register::RAX as u8)
+}
+
+/// Compares the operand fields sidestep reports for a legacy instruction with iced's.
+fn legacy_difference(operands: &sidestep_x64::decode::LegacyOperands, iced: &Iced) -> Option<String> {
+    let has_memory = (0..iced.op_count()).any(|operand| iced.op_kind(operand) == OpKind::Memory);
+    if operands.modrm.is_some() && has_memory && !iced.is_ip_rel_memory_operand() {
+        // With a 67 prefix, the address is 32 bits wide and iced zero-extends the displacement.
+        let displacement = iced.memory_displacement64();
+        if operands.displacement as i64 as u64 != displacement && operands.displacement as u32 as u64 != displacement {
+            return Some(format!(
+                "displacement {} vs iced {:#x}",
+                operands.displacement,
+                iced.memory_displacement64()
+            ));
+        }
+        if let Some(memory) = operands.sib_memory() {
+            let iced_base = register_number(iced.memory_base());
+            let iced_index = register_number(iced.memory_index());
+            let iced_scale = iced.memory_index_scale() as u8;
+            // iced reports scale 1 when there is no index.
+            let scale_matches = memory.scale == iced_scale || iced_index.is_none();
+            if memory.base != iced_base || memory.index != iced_index || !scale_matches {
+                return Some(format!(
+                    "SIB {memory:?} vs iced base {iced_base:?} index {iced_index:?} scale {iced_scale}"
+                ));
+            }
+        }
+    }
+    let immediates: Vec<u32> = (0..iced.op_count())
+        .filter_map(|operand| match iced.op_kind(operand) {
+            OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64 => Some(1),
+            OpKind::Immediate16 => Some(2),
+            OpKind::Immediate32 | OpKind::Immediate32to64 => Some(4),
+            OpKind::Immediate8_2nd | OpKind::Immediate64 => Some(0),
+            _ => None,
+        })
+        .collect();
+    if let ([size], Some(ours)) = (immediates.as_slice(), operands.immediate) {
+        let operand = (0..iced.op_count())
+            .find(|&operand| {
+                matches!(
+                    iced.op_kind(operand),
+                    OpKind::Immediate8
+                        | OpKind::Immediate8to16
+                        | OpKind::Immediate8to32
+                        | OpKind::Immediate8to64
+                        | OpKind::Immediate16
+                        | OpKind::Immediate32
+                        | OpKind::Immediate32to64
+                )
+            })
+            .unwrap();
+        let mask = if *size == 0 { 0 } else { u64::MAX >> (64 - size * 8) };
+        if (ours as u64) & mask != iced.immediate(operand) & mask {
+            return Some(format!("immediate {ours:#x} vs iced {:#x}", iced.immediate(operand)));
+        }
     }
     None
 }

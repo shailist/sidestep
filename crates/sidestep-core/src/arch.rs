@@ -186,6 +186,71 @@ pub trait Architecture: Send + Sync {
     /// calls the callback with it, restores the registers from it, and falls through to the code that follows it.
     /// The length of the code must not depend on `address`.
     fn encode_context_entry(&self, request: &ContextEntryRequest, address: u64) -> Result<ContextEntryCode>;
+
+    /// The length of the padding instruction at the start of `code`, the memory at `address`,
+    /// such as an `int3` or a `nop` that compilers put between functions; `None` if it starts with no such instruction.
+    fn padding_len(&self, code: &[u8], address: u64) -> Option<usize>;
+
+    /// Follows the code of one function from its entries and reports every branch, call and place it could not follow.
+    ///
+    /// It decodes along each path, never byte by byte, so data placed among the code is never decoded,
+    /// and code that no path from the entries reaches is left out.
+    fn walk(&self, system: &dyn SystemCalls, request: &WalkRequest<'_>) -> Result<CodeWalk>;
+}
+
+/// The code of one function, for [`Architecture::walk`].
+#[derive(Clone, Copy, Debug)]
+pub struct WalkRequest<'a> {
+    /// The ranges that hold the function's code.
+    /// The walk follows branches that stay inside them; a jump that leaves them is a tail call.
+    pub ranges: &'a [AddressRange],
+    /// Where the walk starts: the function's entry, and any other address known to start an instruction.
+    pub entries: &'a [u64],
+}
+
+/// A branch from one address to another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BranchEdge {
+    /// The address of the branch instruction.
+    pub from: u64,
+    /// Where it can go.
+    pub to: u64,
+}
+
+/// What [`Architecture::walk`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodeWalk {
+    /// Every jump, conditional branch and jump-table entry the walk found, including tail calls but not calls.
+    pub branches: Vec<BranchEdge>,
+    /// The targets of direct calls, and of direct jumps that leave the function.
+    pub callees: Vec<u64>,
+    /// The addresses of the pointers that calls and jumps through memory read their targets from,
+    /// when the architecture can tell them, such as `[rip+x]` on x64.
+    pub callee_pointers: Vec<u64>,
+    /// The places the walk could not follow.
+    pub unfollowed: Vec<Unfollowed>,
+}
+
+/// A place [`Architecture::walk`] could not follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unfollowed {
+    /// The address of the instruction, or of the bytes that do not decode.
+    pub address: u64,
+    /// Why the walk stopped there.
+    pub reason: UnfollowedReason,
+}
+
+/// Why [`Architecture::walk`] could not follow a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnfollowedReason {
+    /// A jump through a register or memory whose targets the walk could not work out.
+    IndirectJump,
+    /// Bytes that do not decode as an instruction, or an instruction that runs past the function's ranges.
+    InvalidInstruction,
+    /// Memory on the path that could not be read.
+    Unreadable,
+    /// The function has more instructions than the walk follows.
+    TooLarge,
 }
 
 /// What a patch shape plans for: one target.
@@ -198,6 +263,8 @@ pub struct ShapeRequest<'a> {
     pub address: Option<u64>,
     /// The system-call strategy, for reading the memory around the target.
     pub system: &'a dyn SystemCalls,
+    /// The instance's function table, for finding the functions around the target.
+    pub functions: &'a dyn FunctionTable,
 }
 
 /// A second piece of memory a patch uses besides the target, such as padding for a jump or a pointer slot.
@@ -262,6 +329,8 @@ pub struct FunctionsAround {
     /// The end of the nearest function that ends at or before the address, if the table describes one.
     /// It is where that function's last instruction ends.
     pub previous_end: Option<u64>,
+    /// The start of the nearest function that starts after the address, if the table describes one.
+    pub next_start: Option<u64>,
 }
 
 /// Where functions are, from data that describes the code, such as an executable's unwind table.
@@ -274,4 +343,33 @@ pub trait FunctionTable: Send + Sync {
     /// Describes the functions around `address`.
     /// Returns empty results, not an error, for code the table does not describe.
     fn around(&self, system: &dyn SystemCalls, address: u64) -> Result<FunctionsAround>;
+
+    /// Every range of the function that `part`, a range [`FunctionTable::around`] reported, belongs to,
+    /// the range that holds the function's entry first.
+    ///
+    /// Optimised code can split a function into several ranges, for example to move rarely run blocks away from it.
+    fn parts(&self, system: &dyn SystemCalls, part: AddressRange) -> Result<Vec<AddressRange>>;
+}
+
+/// A function table that describes no functions.
+///
+/// With it, planning cannot check any target's branches,
+/// so every install needs [`crate::InstallOptions::allow_unchecked_branches`], and padding must be given by address.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmptyFunctionTable;
+
+impl FunctionTable for EmptyFunctionTable {
+    fn name(&self) -> &'static str {
+        "EmptyFunctionTable"
+    }
+
+    fn around(&self, _: &dyn SystemCalls, _: u64) -> Result<FunctionsAround> {
+        Ok(FunctionsAround::default())
+    }
+
+    fn parts(&self, _: &dyn SystemCalls, part: AddressRange) -> Result<Vec<AddressRange>> {
+        let mut parts = Vec::new();
+        crate::fallible::push(&mut parts, part)?;
+        Ok(parts)
+    }
 }

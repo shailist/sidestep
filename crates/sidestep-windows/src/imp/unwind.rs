@@ -1,12 +1,16 @@
 //! The function table of x64 PE images: their unwind tables, read in memory.
 
 use sidestep_core::arch::{FunctionTable, FunctionsAround};
+use alloc::vec::Vec;
 use sidestep_core::os::{RegionState, SystemCalls, read_memory};
-use sidestep_core::{AddressRange, Result};
+use sidestep_core::{AddressRange, Result, fallible};
 
 const DOS_E_LFANEW: u64 = 0x3C;
 const NT_SIGNATURE: [u8; 4] = *b"PE\0\0";
 /// Offsets from the start of the NT headers.
+const FILE_NUMBER_OF_SECTIONS: usize = 0x6;
+const FILE_SIZE_OF_OPTIONAL_HEADER: usize = 0x14;
+const OPTIONAL_HEADER: u64 = 0x18;
 const OPTIONAL_MAGIC: usize = 0x18;
 const OPTIONAL_MAGIC_END: usize = OPTIONAL_MAGIC + 2;
 const OPTIONAL_SIZE_OF_IMAGE: usize = 0x18 + 0x38;
@@ -15,8 +19,20 @@ const OPTIONAL_EXCEPTION_DIRECTORY: usize = 0x18 + 0x70 + 3 * 8;
 const NT_HEADERS_READ: usize = OPTIONAL_EXCEPTION_DIRECTORY + 8;
 const PE32_PLUS_MAGIC: u16 = 0x20B;
 const EXCEPTION_DIRECTORY_INDEX: u32 = 3;
+/// An `IMAGE_SECTION_HEADER`, and the offsets of its size in memory and its address relative to the image.
+const SECTION_LEN: usize = 40;
+const SECTION_VIRTUAL_SIZE: usize = 8;
+const SECTION_VIRTUAL_ADDRESS: usize = 12;
+/// The PE format allows at most 96 sections.
+const MAX_SECTIONS: usize = 96;
 /// A `RUNTIME_FUNCTION`: the start, end and unwind-information addresses of a function, relative to the image.
 const ENTRY_LEN: u64 = 12;
+/// Set in an entry's unwind-information address when it points at another entry instead (`RUNTIME_FUNCTION_INDIRECT`).
+const INDIRECT_ENTRY: u32 = 1;
+/// `UNW_FLAG_CHAININFO`: the unwind information ends with the entry of the function this range is part of.
+const CHAIN_INFO: u8 = 4;
+/// The longest chain of entries followed to a function's primary entry.
+const MAX_CHAIN: usize = 32;
 
 /// The function table of loaded x64 PE images: their unwind tables (`.pdata`).
 ///
@@ -34,20 +50,56 @@ impl FunctionTable for ImageUnwindTables {
         "ImageUnwindTables"
     }
 
+    /// The neighbours stop at the bounds of the section that holds the address,
+    /// so a function at either end of a section has the section's start or end for a neighbour.
     fn around(&self, system: &dyn SystemCalls, address: u64) -> Result<FunctionsAround> {
         let Some(table) = UnwindTable::of_image_at(system, address)? else {
             return Ok(FunctionsAround::default());
         };
-        Ok(table.around(address))
+        let mut around = table.around(address);
+        if let Some(section) = table.section_at(system, address)? {
+            around.previous_end = Some(around.previous_end.map_or(section.start, |end| end.max(section.start)));
+            around.next_start = Some(around.next_start.map_or(section.end, |start| start.min(section.end)));
+        }
+        Ok(around)
+    }
+
+    /// Optimised code can move rarely run blocks of a function into separate entries,
+    /// whose unwind information chains to the function's entry (`UNW_FLAG_CHAININFO`).
+    /// This reads the whole table to find every entry that chains to the same function.
+    fn parts(&self, system: &dyn SystemCalls, part: AddressRange) -> Result<Vec<AddressRange>> {
+        let parts = match UnwindTable::of_image_at(system, part.start)? {
+            Some(table) => table.parts(system, part)?,
+            None => Vec::new(),
+        };
+        if parts.is_empty() {
+            let mut only = Vec::new();
+            fallible::push(&mut only, part)?;
+            return Ok(only);
+        }
+        Ok(parts)
     }
 }
 
 /// The unwind table of one image.
 struct UnwindTable {
     base: u64,
+    /// The image's size in memory.
+    size: u64,
     /// The address of the first entry.
     entries: u64,
     count: u64,
+    /// The address of the section table.
+    sections: u64,
+    section_count: usize,
+}
+
+/// A `RUNTIME_FUNCTION`, with addresses relative to the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry {
+    start: u32,
+    end: u32,
+    unwind: u32,
 }
 
 impl UnwindTable {
@@ -70,6 +122,16 @@ impl UnwindTable {
             return Ok(None);
         };
         let field = |offset| u32_at(&nt, offset);
+        let half = |offset: usize| {
+            nt.get(offset..offset.saturating_add(2))
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u16::from_le_bytes)
+        };
+        let (Some(section_count), Some(optional_len)) =
+            (half(FILE_NUMBER_OF_SECTIONS), half(FILE_SIZE_OF_OPTIONAL_HEADER))
+        else {
+            return Ok(None);
+        };
         let magic = nt
             .get(OPTIONAL_MAGIC..OPTIONAL_MAGIC_END)
             .and_then(|bytes| bytes.try_into().ok())
@@ -93,15 +155,45 @@ impl UnwindTable {
         if !readable(system, AddressRange::with_len(entries, size))? {
             return Ok(None);
         }
+        let sections = base
+            .wrapping_add(u64::from(nt_offset))
+            .wrapping_add(OPTIONAL_HEADER)
+            .wrapping_add(u64::from(optional_len));
         Ok(Some(UnwindTable {
             base,
+            size: u64::from(size_of_image),
             entries,
             count: size / ENTRY_LEN,
+            sections,
+            section_count: usize::from(section_count).min(MAX_SECTIONS),
         }))
+    }
+
+    /// The section that holds `address`, as its size in memory bounds it.
+    fn section_at(&self, system: &dyn SystemCalls, address: u64) -> Result<Option<AddressRange>> {
+        let Some(table) = read(system, self.sections, self.section_count.saturating_mul(SECTION_LEN))? else {
+            return Ok(None);
+        };
+        let rva = address.wrapping_sub(self.base);
+        for header in table.as_chunks::<SECTION_LEN>().0 {
+            let (Some(size), Some(start)) =
+                (u32_at(header, SECTION_VIRTUAL_SIZE), u32_at(header, SECTION_VIRTUAL_ADDRESS))
+            else {
+                continue;
+            };
+            let (start, end) = (u64::from(start), u64::from(start).saturating_add(u64::from(size)));
+            if (start..end).contains(&rva) {
+                return Ok(AddressRange::new(self.base.wrapping_add(start), self.base.wrapping_add(end)));
+            }
+        }
+        Ok(None)
     }
 
     /// The start and end of entry `index`, as addresses; `None` for a malformed entry.
     fn entry(&self, index: u64) -> Option<AddressRange> {
+        if index >= self.count {
+            return None;
+        }
         let entry = self.entries.wrapping_add(index.wrapping_mul(ENTRY_LEN));
         // SAFETY: `of_image_at` checked that all `count` entries are committed and readable,
         // and the image stays loaded while it is queried, as `ImageUnwindTables` requires.
@@ -131,24 +223,170 @@ impl UnwindTable {
             .checked_sub(1)
             .and_then(|index| self.entry(index).map(|function| (index, function)));
         match last {
-            None => FunctionsAround::default(),
+            None => FunctionsAround {
+                next_start: self.entry(0).map(|next| next.start),
+                ..FunctionsAround::default()
+            },
             Some((index, function)) if function.contains(address) => FunctionsAround {
                 containing: Some(function),
                 previous_end: index
                     .checked_sub(1)
                     .and_then(|index| self.entry(index))
                     .map(|previous| previous.end),
+                next_start: self.entry(low).map(|next| next.start),
             },
             Some((_, function)) => FunctionsAround {
                 containing: None,
                 previous_end: Some(function.end),
+                next_start: self.entry(low).map(|next| next.start),
             },
         }
+    }
+
+    /// The raw entry at `index`.
+    fn raw_entry(&self, index: u64) -> Option<Entry> {
+        if index >= self.count {
+            return None;
+        }
+        let entry = self.entries.wrapping_add(index.wrapping_mul(ENTRY_LEN));
+        // SAFETY: `of_image_at` checked that all `count` entries are committed and readable,
+        // and the image stays loaded while it is queried, as `ImageUnwindTables` requires.
+        unsafe {
+            Some(Entry {
+                start: core::ptr::read_unaligned(entry as *const u32),
+                end: core::ptr::read_unaligned(entry.wrapping_add(4) as *const u32),
+                unwind: core::ptr::read_unaligned(entry.wrapping_add(8) as *const u32),
+            })
+        }
+    }
+
+    /// Every range of the function `part` belongs to, its primary entry's range first;
+    /// empty if `part` is not an entry of this table.
+    fn parts(&self, system: &dyn SystemCalls, part: AddressRange) -> Result<Vec<AddressRange>> {
+        let mut reader = ImageReader::new(system, self.base, self.size);
+        let Some(index) = (0..self.count).find(|&index| self.entry(index).is_some_and(|entry| entry == part)) else {
+            return Ok(Vec::new());
+        };
+        let Some(entry) = self.raw_entry(index) else {
+            return Ok(Vec::new());
+        };
+        let Some(primary) = self.primary(&mut reader, entry)? else {
+            return Ok(Vec::new());
+        };
+        let mut parts = Vec::new();
+        let range = |entry: Entry| {
+            AddressRange::new(
+                self.base.wrapping_add(u64::from(entry.start)),
+                self.base.wrapping_add(u64::from(entry.end)),
+            )
+        };
+        if let Some(primary_range) = range(primary) {
+            fallible::push(&mut parts, primary_range)?;
+        }
+        for index in 0..self.count {
+            let Some(entry) = self.raw_entry(index) else {
+                continue;
+            };
+            if entry.start == primary.start {
+                continue;
+            }
+            // An entry that does not chain anywhere is its own primary, and most entries are.
+            if self.primary(&mut reader, entry)?.is_some_and(|other| other.start == primary.start)
+                && let Some(entry_range) = range(entry)
+            {
+                fallible::push(&mut parts, entry_range)?;
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Follows the chain of unwind information from `entry` to the entry of the function it is part of.
+    /// Returns `None` if the chain cannot be read or is too long.
+    fn primary(&self, reader: &mut ImageReader<'_>, mut entry: Entry) -> Result<Option<Entry>> {
+        for _ in 0..MAX_CHAIN {
+            let next = if entry.unwind & INDIRECT_ENTRY != 0 {
+                reader.entry(entry.unwind & !INDIRECT_ENTRY)?
+            } else {
+                let Some(header) = reader.u32(entry.unwind)? else {
+                    return Ok(None);
+                };
+                let [version_and_flags, _, code_count, _] = header.to_le_bytes();
+                if version_and_flags >> 3 & CHAIN_INFO == 0 {
+                    return Ok(Some(entry));
+                }
+                // The unwind codes are 2 bytes each, padded to an even count; the chained entry follows them.
+                let codes = u32::from(code_count).saturating_add(1) & !1;
+                reader.entry(entry.unwind.saturating_add(4).saturating_add(codes.saturating_mul(2)))?
+            };
+            match next {
+                Some(next) => entry = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Reads small values from an image, given addresses relative to it, querying each region it reads from once.
+struct ImageReader<'a> {
+    system: &'a dyn SystemCalls,
+    base: u64,
+    size: u64,
+    /// The last committed, readable region found.
+    readable: Option<AddressRange>,
+}
+
+impl<'a> ImageReader<'a> {
+    fn new(system: &'a dyn SystemCalls, base: u64, size: u64) -> Self {
+        ImageReader {
+            system,
+            base,
+            size,
+            readable: None,
+        }
+    }
+
+    /// Reads the `u32` at `rva`, or returns `None` if it lies outside the image or is not readable.
+    fn u32(&mut self, rva: u32) -> Result<Option<u32>> {
+        let rva = u64::from(rva);
+        if rva.checked_add(4).is_none_or(|end| end > self.size) {
+            return Ok(None);
+        }
+        let address = self.base.wrapping_add(rva);
+        let Some(wanted) = AddressRange::with_len(address, 4) else {
+            return Ok(None);
+        };
+        let inside = |range: &AddressRange| range.start <= wanted.start && wanted.end <= range.end;
+        if !self.readable.as_ref().is_some_and(inside) {
+            let region = self.system.query(address)?;
+            if region.state != RegionState::Committed || !region.protection.is_readable() {
+                return Ok(None);
+            }
+            self.readable = Some(region.range);
+            if !inside(&region.range) {
+                // A value across two regions; reading it byte by byte is not worth the code for how rarely it happens.
+                return Ok(None);
+            }
+        }
+        // SAFETY: the four bytes lie inside a committed, readable region of an image that stays loaded.
+        Ok(Some(unsafe { core::ptr::read_unaligned(address as *const u32) }))
+    }
+
+    /// Reads the `RUNTIME_FUNCTION` at `rva`.
+    fn entry(&mut self, rva: u32) -> Result<Option<Entry>> {
+        let (Some(start), Some(end), Some(unwind)) = (
+            self.u32(rva)?,
+            self.u32(rva.saturating_add(4))?,
+            self.u32(rva.saturating_add(8))?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Entry { start, end, unwind }))
     }
 }
 
 /// Reads exactly `len` bytes at `address`, or returns `None` if any of them is not readable.
-fn read(system: &dyn SystemCalls, address: u64, len: usize) -> Result<Option<alloc::vec::Vec<u8>>> {
+fn read(system: &dyn SystemCalls, address: u64, len: usize) -> Result<Option<Vec<u8>>> {
     match read_memory(system, address, len) {
         Ok(bytes) if bytes.len() == len => Ok(Some(bytes)),
         Ok(_) => Ok(None),
@@ -202,6 +440,22 @@ mod tests {
         // and an 8-byte `nop` fills the rest.
         assert_eq!(function.len(), 24);
         assert_eq!(around.previous_end, Some(close - 8));
+    }
+
+    #[test]
+    fn the_functions_at_the_ends_of_the_table_have_their_section_for_a_neighbour() {
+        let system = NtdllExports::resolve().unwrap();
+        let table = UnwindTable::of_image_at(&system, export("ntdll.dll", "NtClose")).unwrap().unwrap();
+        let first = table.entry(0).unwrap();
+        let section = table.section_at(&system, first.start).unwrap().unwrap();
+        let around = ImageUnwindTables.around(&system, first.start).unwrap();
+        assert_eq!(around.previous_end, Some(section.start));
+
+        let last = table.entry(table.count - 1).unwrap();
+        let section = table.section_at(&system, last.start).unwrap().unwrap();
+        let around = ImageUnwindTables.around(&system, last.start).unwrap();
+        assert_eq!(around.next_start, Some(section.end));
+        assert_eq!(table.entry(table.count), None);
     }
 
     #[test]

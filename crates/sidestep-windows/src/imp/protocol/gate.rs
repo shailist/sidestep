@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::time::Duration;
 use sidestep_core::os::{Protection, SystemCalls, ThreadHandle};
-use sidestep_core::patch::{PatchWrite, ThreadMove, ThreadSafety, verify_expected};
+use sidestep_core::patch::{CheckContext, PatchWrite, ThreadMove, ThreadSafety, verify_expected};
 use sidestep_core::arch::PatchBytes;
 use sidestep_core::{AddressRange, Error, ErrorKind, Result, fallible};
 
@@ -41,18 +41,7 @@ pub unsafe fn gated_write(
     timeout: Duration,
     events: &dyn GateEvents,
 ) -> Result<()> {
-    if !matches!(gate.len(), 1 | 2) {
-        return Err(Error::new(ErrorKind::InvalidArgument));
-    }
-    for write in writes.iter().filter(|write| write.is_entered_directly()) {
-        if write.first_instruction_len < gate.len() || write.new.len() < gate.len() {
-            return Err(Error::new(ErrorKind::Unsupported).at(write.address));
-        }
-        // An unaligned 2-byte write is atomic only if it does not cross a cache line.
-        if gate.len() == 2 && write.address % 64 == 63 {
-            return Err(Error::new(ErrorKind::Unsupported).at(write.address));
-        }
-    }
+    check_gates(writes, gate.len())?;
     let mut old_protections: Vec<Protection> = fallible::vec_with_capacity(writes.len())?;
     verify_expected(system, writes)?;
     events.before_gating(system, writes)?;
@@ -100,13 +89,33 @@ pub unsafe fn gated_write(
     Ok(())
 }
 
+/// Fails unless a gate of `gate_len` bytes can be written atomically
+/// at the start of every write that threads enter directly:
+/// the first instruction and the patch must each be at least as long as the gate,
+/// and a 2-byte gate must not cross a cache line.
+pub fn check_gates(writes: &[PatchWrite], gate_len: usize) -> Result<()> {
+    if !matches!(gate_len, 1 | 2) {
+        return Err(Error::new(ErrorKind::InvalidArgument));
+    }
+    for write in writes.iter().filter(|write| write.is_entered_directly()) {
+        if write.first_instruction_len < gate_len || write.new.len() < gate_len {
+            return Err(Error::new(ErrorKind::Unsupported).at(write.address));
+        }
+        // An unaligned 2-byte write is atomic only if it does not cross a cache line.
+        if gate_len == 2 && write.address % 64 == 63 {
+            return Err(Error::new(ErrorKind::Unsupported).at(write.address));
+        }
+    }
+    Ok(())
+}
+
 /// The first `len` bytes of `bytes`; the checks before gating ensure every patch has at least the gate's length.
 fn prefix(bytes: &PatchBytes, len: usize) -> &[u8] {
     bytes.as_slice().get(..len).unwrap_or_default()
 }
 
 /// The bytes a write covers; `verify_expected` has checked that they do not wrap the address space.
-fn range(write: &PatchWrite) -> AddressRange {
+pub(super) fn range(write: &PatchWrite) -> AddressRange {
     AddressRange {
         start: write.address,
         end: write.address.wrapping_add(write.new.len() as u64),
@@ -236,14 +245,32 @@ impl Default for SpinGate {
     }
 }
 
+impl SpinGate {
+    const GATE: [u8; 2] = [0xEB, 0xFE];
+}
+
 impl ThreadSafety for SpinGate {
     fn name(&self) -> &'static str {
         "SpinGate"
     }
 
+    /// Also refuses to gate code that the system-call strategy runs:
+    /// the committing thread calls it while the gates are in place, and would spin on its own gate.
+    fn check(&self, context: &CheckContext<'_>, writes: &[PatchWrite]) -> Result<()> {
+        check_gates(writes, Self::GATE.len()).map_err(|error| error.in_strategy(self.name()))?;
+        for write in writes.iter().filter(|write| write.is_entered_directly()) {
+            if context.system.runs_code_in(range(write)) {
+                return Err(Error::new(ErrorKind::UsedByCommit)
+                    .at(write.address)
+                    .in_strategy(self.name()));
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn apply(&self, system: &dyn SystemCalls, writes: &[PatchWrite], _moves: &[ThreadMove]) -> Result<()> {
         // SAFETY: forwarded from the caller.
-        unsafe { gated_write(system, writes, &[0xEB, 0xFE], self.timeout, &NoEvents) }
+        unsafe { gated_write(system, writes, &Self::GATE, self.timeout, &NoEvents) }
             .map_err(|error| error.in_strategy(self.name()))
     }
 }

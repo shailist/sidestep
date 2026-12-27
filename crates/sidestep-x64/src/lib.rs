@@ -28,6 +28,7 @@ pub mod context;
 pub mod decode;
 pub mod relocate;
 pub mod shape;
+pub mod walk;
 
 pub use context::Context;
 pub use decode::{Instruction, decode, decode_covering};
@@ -36,8 +37,10 @@ pub use shape::{Absolute14, IndirectSlot, Rel32, ShortJumpToPadding};
 
 use alloc::vec::Vec;
 use sidestep_core::arch::{
-    Analysis, Architecture, ContextEntryCode, ContextEntryRequest, JumpTarget, PatchBytes, PatchShape, Relocated,
+    Analysis, Architecture, CodeWalk, ContextEntryCode, ContextEntryRequest, JumpTarget, PatchBytes, PatchShape,
+    Relocated, WalkRequest,
 };
+use sidestep_core::os::SystemCalls;
 use sidestep_core::{Displacement, Error, ErrorKind, Result, fallible};
 
 /// The x64 architecture.
@@ -135,6 +138,14 @@ impl Architecture for X64 {
 
     fn encode_context_entry(&self, request: &ContextEntryRequest, address: u64) -> Result<ContextEntryCode> {
         context::encode_context_entry(request, address)
+    }
+
+    fn padding_len(&self, code: &[u8], address: u64) -> Option<usize> {
+        shape::padding_instruction_len(code, address)
+    }
+
+    fn walk(&self, system: &dyn SystemCalls, request: &WalkRequest<'_>) -> Result<CodeWalk> {
+        walk::walk(system, request)
     }
 }
 

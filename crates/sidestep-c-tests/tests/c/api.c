@@ -271,3 +271,42 @@ int sidestep_c_test_patch_shapes(binary_function padded, binary_function through
     CHECK(strcmp(sidestep_status_description(SIDESTEP_STATUS_NO_PADDING), "no usable padding near the target") == 0);
     return 0;
 }
+
+// `committed_by_spin_gate` is a function the spin gate's own commit calls, such as ntdll's NtGetContextThread.
+int sidestep_c_test_checks(binary_function target, void *committed_by_spin_gate) {
+    static sidestep_detour detour;
+    sidestep_transaction *transaction;
+    sidestep_plan *plan;
+    sidestep_error error;
+
+    // The spin gate refuses the target before writing anything, and leaves the plan for another protocol.
+    sidestep_commit_options spin_gate = {.size = sizeof spin_gate, .protocol = SIDESTEP_PROTOCOL_SPIN_GATE};
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_detour(transaction, &detour, committed_by_spin_gate, (void *)add_times_ten, NULL, NULL,
+                                  NULL) == SIDESTEP_OK);
+    CHECK(sidestep_prepare(&transaction, &plan, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_commit(&plan, &spin_gate, &error) == SIDESTEP_STATUS_USED_BY_COMMIT);
+    CHECK(error.has_address && error.address == (uint64_t)(uintptr_t)committed_by_spin_gate);
+    CHECK(plan != NULL);
+    sidestep_plan_destroy(plan);
+    CHECK(!sidestep_detour_is_installed(&detour));
+
+    // The flag that accepts unchecked branches is known to both install functions.
+    sidestep_install_options unchecked = {.size = sizeof unchecked, .flags = SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES};
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_detour(transaction, &detour, (void *)target, (void *)add_times_ten, NULL, &unchecked, NULL)
+          == SIDESTEP_OK);
+    CHECK(sidestep_prepare(&transaction, &plan, NULL) == SIDESTEP_OK);
+    sidestep_plan_destroy(plan);
+
+    CHECK(strcmp(sidestep_status_description(SIDESTEP_STATUS_BRANCH_INTO_PATCH),
+                 "a branch in the function lands inside the overwritten bytes") == 0);
+    CHECK(strcmp(sidestep_status_description(SIDESTEP_STATUS_UNCHECKED_BRANCHES),
+                 "the function's branches could not all be followed") == 0);
+    CHECK(strcmp(sidestep_status_description(SIDESTEP_STATUS_EXCEPTION_DISPATCH),
+                 "the system runs the target while dispatching exceptions") == 0);
+    CHECK(strcmp(sidestep_status_description(SIDESTEP_STATUS_USED_BY_COMMIT),
+                 "the commit runs the target while it is gated") == 0);
+    CHECK(SIDESTEP_STATUS_UNKNOWN == 16);
+    return 0;
+}

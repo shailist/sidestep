@@ -6,7 +6,7 @@
 use core::hint::black_box;
 use sidestep::{
     Absolute14, Detour, ErrorKind, IndirectSlot, InstallOptions, NearPool, NtdllExports, PlainWrite, Rel32,
-    SHORT_JUMP_TO_PADDING, Sidestep, SuspendAndRelocate,
+    ShortJumpToPadding, Sidestep, SuspendAndRelocate,
 };
 
 core::arch::global_asm!(
@@ -137,7 +137,7 @@ fn short_jump_to_given_padding_restores_the_padding_on_removal() {
 
     for _ in 0..2 {
         let writes = install(&PADDED, target, padded_detour, |options| {
-            options.patch_shape(&SHORT_JUMP_TO_PADDING);
+            options.patch_shape(&ShortJumpToPadding);
             // SAFETY: the five bytes are int3 padding that no code runs.
             unsafe { options.patch_shape_address(padding) };
         });
@@ -160,7 +160,7 @@ fn short_jump_finds_no_padding_after_code() {
     // SAFETY: as in `install`.
     unsafe { transaction.install(&AFTER_CODE, sidestep_shape_after_code as Binary, after_code_detour) }
         .unwrap()
-        .patch_shape(&SHORT_JUMP_TO_PADDING);
+        .patch_shape(&ShortJumpToPadding);
     let error = transaction.prepare().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::NoPadding);
 }
@@ -292,7 +292,7 @@ fn short_jump_finds_padding_before_a_system_call_stub() {
     // SAFETY: the detour has the export's signature and calls the original.
     unsafe { transaction.install(&QUERY_TIMER_RESOLUTION, target, query_timer_resolution_detour) }
         .unwrap()
-        .patch_shape(&SHORT_JUMP_TO_PADDING);
+        .patch_shape(&ShortJumpToPadding);
     let plan = transaction.prepare().unwrap();
     let writes: Vec<_> = plan
         .writes()

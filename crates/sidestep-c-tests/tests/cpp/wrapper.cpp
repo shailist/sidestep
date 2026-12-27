@@ -164,5 +164,10 @@ extern "C" int sidestep_cpp_test_padding(binary padded) {
     }
     CHECK(padded(2, 3) == 5);
     CHECK(padding[0] == 0xCC && padding[4] == 0xCC);
+
+    // The option that accepts unchecked branches sets its flag on both option classes.
+    CHECK(sidestep::install_options().allow_unchecked_branches().raw().flags == SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES);
+    CHECK(sidestep::context_hook_options().allow_unchecked_branches().raw().flags
+          == SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES);
     return 0;
 }

@@ -1,6 +1,6 @@
 //! Writing patches: the thread-safety strategy, the built-in `PlainWrite`, and the shared write routine.
 
-use crate::arch::PatchBytes;
+use crate::arch::{Architecture, FunctionTable, PatchBytes};
 use crate::os::{Protection, RegionState, SystemCalls};
 use crate::{AddressRange, Error, ErrorKind, Result};
 
@@ -49,10 +49,30 @@ pub struct ThreadMove {
     pub to: u64,
 }
 
+/// What [`ThreadSafety::check`] can use: the instance's strategies.
+#[derive(Clone, Copy)]
+pub struct CheckContext<'a> {
+    /// The architecture, for decoding code.
+    pub architecture: &'a dyn Architecture,
+    /// The system-call strategy.
+    pub system: &'a dyn SystemCalls,
+    /// The function table, for finding where functions are.
+    pub functions: &'a dyn FunctionTable,
+}
+
 /// The thread-safety strategy: how patches are written while other threads may be running the targets.
 pub trait ThreadSafety: Send + Sync {
     /// The name of the protocol, for error messages.
     fn name(&self) -> &'static str;
+
+    /// Fails if this protocol cannot make `writes` safely, for example because it would gate code the commit runs.
+    ///
+    /// A commit calls it before it writes anything or stops any thread, and gives the plan back if it fails.
+    /// The default accepts every write.
+    fn check(&self, context: &CheckContext<'_>, writes: &[PatchWrite]) -> Result<()> {
+        let _ = (context, writes);
+        Ok(())
+    }
 
     /// Makes every write in `writes`, in order, or none of them.
     ///

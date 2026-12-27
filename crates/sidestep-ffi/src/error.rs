@@ -39,7 +39,17 @@ pub const SIDESTEP_STATUS_INNER_CALL: sidestep_status = 14;
 /// A patch shape that jumps through padding found no padding it could use near the target.
 pub const SIDESTEP_STATUS_NO_PADDING: sidestep_status = 15;
 /// A failure this version of the header has no code for.
+/// New codes are added after it, so its value never changes.
 pub const SIDESTEP_STATUS_UNKNOWN: sidestep_status = 16;
+/// A branch in the target's function lands inside the bytes the patch overwrites.
+pub const SIDESTEP_STATUS_BRANCH_INTO_PATCH: sidestep_status = 17;
+/// The branches of the target's function could not all be followed, so a branch might land inside the patch.
+/// `SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES` accepts such a target.
+pub const SIDESTEP_STATUS_UNCHECKED_BRANCHES: sidestep_status = 18;
+/// The system runs the target while it dispatches an exception, so an exception gate there would fault again.
+pub const SIDESTEP_STATUS_EXCEPTION_DISPATCH: sidestep_status = 19;
+/// The commit itself runs the target while the protocol has it gated.
+pub const SIDESTEP_STATUS_USED_BY_COMMIT: sidestep_status = 20;
 
 /// The details of a failure.
 ///
@@ -82,6 +92,10 @@ pub(crate) fn status_of(kind: ErrorKind) -> sidestep_status {
         ErrorKind::PartiallyApplied => SIDESTEP_STATUS_PARTIALLY_APPLIED,
         ErrorKind::InnerCall => SIDESTEP_STATUS_INNER_CALL,
         ErrorKind::NoPadding => SIDESTEP_STATUS_NO_PADDING,
+        ErrorKind::BranchIntoPatch => SIDESTEP_STATUS_BRANCH_INTO_PATCH,
+        ErrorKind::UncheckedBranches => SIDESTEP_STATUS_UNCHECKED_BRANCHES,
+        ErrorKind::ExceptionDispatch => SIDESTEP_STATUS_EXCEPTION_DISPATCH,
+        ErrorKind::UsedByCommit => SIDESTEP_STATUS_USED_BY_COMMIT,
         _ => SIDESTEP_STATUS_UNKNOWN,
     }
 }
@@ -144,6 +158,10 @@ pub extern "C" fn sidestep_status_description(status: sidestep_status) -> *const
         SIDESTEP_STATUS_PARTIALLY_APPLIED => c"commit failed and could not restore what it wrote",
         SIDESTEP_STATUS_INNER_CALL => c"a call inside the overwritten bytes would return into the patch",
         SIDESTEP_STATUS_NO_PADDING => c"no usable padding near the target",
+        SIDESTEP_STATUS_BRANCH_INTO_PATCH => c"a branch in the function lands inside the overwritten bytes",
+        SIDESTEP_STATUS_UNCHECKED_BRANCHES => c"the function's branches could not all be followed",
+        SIDESTEP_STATUS_EXCEPTION_DISPATCH => c"the system runs the target while dispatching exceptions",
+        SIDESTEP_STATUS_USED_BY_COMMIT => c"the commit runs the target while it is gated",
         _ => c"unknown status",
     };
     description.as_ptr()
@@ -153,29 +171,34 @@ pub extern "C" fn sidestep_status_description(status: sidestep_status) -> *const
 mod tests {
     use super::*;
 
-    const KINDS: [ErrorKind; 15] = [
-        ErrorKind::InvalidInstruction,
-        ErrorKind::Unrelocatable,
-        ErrorKind::TargetTooShort,
-        ErrorKind::OutOfRange,
-        ErrorKind::NoMemory,
-        ErrorKind::TargetChanged,
-        ErrorKind::MemoryProtection,
-        ErrorKind::ThreadOperation,
-        ErrorKind::Timeout,
-        ErrorKind::Unsupported,
-        ErrorKind::InvalidArgument,
-        ErrorKind::HookState,
-        ErrorKind::PartiallyApplied,
-        ErrorKind::InnerCall,
-        ErrorKind::NoPadding,
+    /// Every kind, in the order of its status; 16, `SIDESTEP_STATUS_UNKNOWN`, has no kind.
+    const KINDS: [(ErrorKind, sidestep_status); 19] = [
+        (ErrorKind::InvalidInstruction, 1),
+        (ErrorKind::Unrelocatable, 2),
+        (ErrorKind::TargetTooShort, 3),
+        (ErrorKind::OutOfRange, 4),
+        (ErrorKind::NoMemory, 5),
+        (ErrorKind::TargetChanged, 6),
+        (ErrorKind::MemoryProtection, 7),
+        (ErrorKind::ThreadOperation, 8),
+        (ErrorKind::Timeout, 9),
+        (ErrorKind::Unsupported, 10),
+        (ErrorKind::InvalidArgument, 11),
+        (ErrorKind::HookState, 12),
+        (ErrorKind::PartiallyApplied, 13),
+        (ErrorKind::InnerCall, 14),
+        (ErrorKind::NoPadding, 15),
+        (ErrorKind::BranchIntoPatch, 17),
+        (ErrorKind::UncheckedBranches, 18),
+        (ErrorKind::ExceptionDispatch, 19),
+        (ErrorKind::UsedByCommit, 20),
     ];
 
     #[test]
     fn each_kind_has_its_own_status_and_the_core_description() {
-        for (index, kind) in KINDS.into_iter().enumerate() {
+        for (kind, expected) in KINDS {
             let status = status_of(kind);
-            assert_eq!(status, index as i32 + 1);
+            assert_eq!(status, expected);
             // SAFETY: the function returns a static NUL-terminated string.
             let description = unsafe { CStr::from_ptr(sidestep_status_description(status)) };
             assert_eq!(description.to_str().unwrap(), kind.description());

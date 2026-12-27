@@ -35,6 +35,74 @@ pub struct Instruction {
     rip_relative: Option<RipRelative>,
     lea: Option<Lea>,
     jumps_through_memory: bool,
+    legacy: Option<LegacyOperands>,
+}
+
+/// The fields of a legacy instruction (one without a VEX, EVEX or XOP prefix) that name its operands,
+/// for recognising short instruction sequences such as the code that reads a jump table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegacyOperands {
+    /// The opcode map: 0 for one-byte opcodes, 1 for opcodes after `0F`, 2 after `0F 38`, 3 after `0F 3A`.
+    pub map: u8,
+    /// The opcode byte.
+    pub opcode: u8,
+    /// The REX prefix, or 0 if there is none.
+    pub rex: u8,
+    /// Whether a `66` prefix is present.
+    pub operand_size_prefix: bool,
+    /// The ModRM byte, if the instruction has one.
+    pub modrm: Option<u8>,
+    /// The SIB byte, if the instruction has one.
+    pub sib: Option<u8>,
+    /// The memory operand's displacement, sign-extended, or 0 if there is none.
+    pub displacement: i32,
+    /// The immediate operand, sign-extended, if it is 1, 2 or 4 bytes long.
+    pub immediate: Option<i64>,
+}
+
+impl LegacyOperands {
+    /// The ModRM `reg` field extended by REX.R: a register number from 0 (`rax`) to 15 (`r15`), or an opcode extension.
+    pub fn reg(&self) -> Option<u8> {
+        let modrm = self.modrm?;
+        Some((modrm >> 3 & 7) | (self.rex & 4) << 1)
+    }
+
+    /// The register the ModRM `rm` field names, extended by REX.B, if the operand is a register.
+    pub fn rm_register(&self) -> Option<u8> {
+        let modrm = self.modrm?;
+        (modrm >> 6 == 3).then_some((modrm & 7) | (self.rex & 1) << 3)
+    }
+
+    /// The base and index registers and the scale of a memory operand that has a SIB byte.
+    /// The base is `None` when the SIB byte names none, and so is the index.
+    pub fn sib_memory(&self) -> Option<SibMemory> {
+        let modrm = self.modrm?;
+        let sib = self.sib?;
+        let mode = modrm >> 6;
+        let base = sib & 7;
+        let index = (sib >> 3 & 7) | (self.rex & 2) << 2;
+        Some(SibMemory {
+            base: (!(mode == 0 && base == 5)).then_some(base | (self.rex & 1) << 3),
+            index: (index != 4).then_some(index),
+            scale: 1 << (sib >> 6),
+        })
+    }
+
+    /// Whether REX.W is set, which makes most instructions operate on 64 bits.
+    pub fn is_64_bit(&self) -> bool {
+        self.rex & 8 != 0
+    }
+}
+
+/// A memory operand of the form `[base + index * scale + displacement]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SibMemory {
+    /// The base register, 0 to 15.
+    pub base: Option<u8>,
+    /// The index register, 0 to 15.
+    pub index: Option<u8>,
+    /// 1, 2, 4 or 8.
+    pub scale: u8,
 }
 
 /// A branch with a target relative to the next instruction.
@@ -135,6 +203,11 @@ impl Instruction {
     /// Whether the instruction is a near `jmp` through memory or a register, such as `jmp [rip+x]`.
     pub fn jumps_through_memory(&self) -> bool {
         self.jumps_through_memory
+    }
+
+    /// The operand fields, if the instruction is a legacy one.
+    pub fn legacy(&self) -> Option<LegacyOperands> {
+        self.legacy
     }
 }
 
@@ -265,8 +338,9 @@ struct ModRm {
     byte: u8,
     /// The operand is a register: `mod` is 3, or the form ignores `mod`.
     register: bool,
-    sib: bool,
+    sib: Option<u8>,
     rip_relative_offset: Option<u8>,
+    displacement: i32,
 }
 
 struct Decoder<'a> {
@@ -439,8 +513,9 @@ impl Decoder<'_> {
         let mut modrm = ModRm {
             byte,
             register: ignore_mod || mode == 3,
-            sib: false,
+            sib: None,
             rip_relative_offset: None,
+            displacement: 0,
         };
         if modrm.register {
             return Some(modrm);
@@ -451,8 +526,8 @@ impl Decoder<'_> {
             _ => 0,
         };
         if rm == 4 {
-            modrm.sib = true;
             let sib = self.next()?;
+            modrm.sib = Some(sib);
             if mode == 0 && sib & 7 == 5 {
                 displacement = 4;
             }
@@ -460,7 +535,10 @@ impl Decoder<'_> {
             modrm.rip_relative_offset = Some(self.position as u8);
             displacement = 4;
         }
-        self.skip(displacement)?;
+        if displacement != 0 {
+            // A 1- or 4-byte displacement always fits in an i32.
+            modrm.displacement = self.read_signed(displacement)? as i32;
+        }
         Some(modrm)
     }
 
@@ -518,7 +596,14 @@ impl Decoder<'_> {
         } else {
             usize::from(first.immediate)
         };
+        let immediate_start = self.position;
         self.skip(immediate)?;
+        let immediate = match self.code.get(immediate_start..self.position) {
+            Some(&[a]) => Some(i64::from(a as i8)),
+            Some(&[a, b]) => Some(i64::from(i16::from_le_bytes([a, b]))),
+            Some(&[a, b, c, d]) => Some(i64::from(i32::from_le_bytes([a, b, c, d]))),
+            _ => None,
+        };
         let displacement = match first.relative_size {
             0 => None,
             1 | 4 => Some(self.read_signed(first.relative_size)?),
@@ -576,6 +661,19 @@ impl Decoder<'_> {
             rip_relative,
             lea,
             jumps_through_memory: first.branch == FormBranch::JmpNearIndirect,
+            legacy: match (vector, space) {
+                (None, space::LEGACY..=space::LEGACY_0F3A) => Some(LegacyOperands {
+                    map: space as u8,
+                    opcode,
+                    rex: prefixes.rex.unwrap_or(0) & 0x0F,
+                    operand_size_prefix: prefixes.operand_size,
+                    modrm: modrm.map(|modrm| modrm.byte),
+                    sib: modrm.and_then(|modrm| modrm.sib),
+                    displacement: modrm.map_or(0, |modrm| modrm.displacement),
+                    immediate,
+                }),
+                _ => None,
+            },
         })
     }
 }
@@ -651,7 +749,7 @@ fn after_modrm(form: &Form, modrm: Option<ModRm>, vector: Option<Vector>) -> boo
         }
         if (form.flags & MEMORY_ONLY != 0 && modrm.register)
             || (form.flags & REGISTER_ONLY != 0 && !modrm.register)
-            || (form.flags & VSIB != 0 && !modrm.sib)
+            || (form.flags & VSIB != 0 && modrm.sib.is_none())
         {
             return false;
         }

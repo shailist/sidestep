@@ -194,6 +194,9 @@ mod tests {
             0
         }
         fn yield_now(&self) {}
+        fn runs_code_in(&self, _: AddressRange) -> bool {
+            false
+        }
         fn has_exited(&self, _: ThreadHandle) -> Result<bool> {
             unimplemented!()
         }

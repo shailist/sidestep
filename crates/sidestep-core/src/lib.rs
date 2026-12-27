@@ -26,6 +26,7 @@ extern crate alloc;
 
 pub mod address;
 pub mod arch;
+pub mod branches;
 pub mod context;
 pub mod detour;
 pub mod error;
@@ -36,6 +37,7 @@ pub mod near;
 pub mod once;
 pub mod os;
 pub mod patch;
+pub mod sort;
 pub mod transaction;
 
 pub use address::{AddressRange, Displacement};
@@ -44,5 +46,5 @@ pub use detour::Detour;
 pub use error::{Error, ErrorKind, InstructionBytes, Result};
 pub use function::Function;
 pub use memory::NearPool;
-pub use patch::PlainWrite;
+pub use patch::{CheckContext, PlainWrite};
 pub use transaction::{CommitError, ContextHookOptions, Hook, InstallOptions, Plan, Sidestep, Transaction};

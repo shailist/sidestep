@@ -18,6 +18,10 @@
 // Use it only if the callback, and everything it calls, leaves every vector register unchanged.
 #define SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS 4
 
+// Accept a target whose function's branches could not all be followed, such as JIT code.
+// Use it only when you know that no code jumps into the overwritten bytes.
+#define SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES 8
+
 // The shared state of every transaction: the strategies, and the memory pool for stubs and trampolines.
 //
 // Create one with `sidestep_instance_create` and keep it for as long as hooks are installed.
@@ -136,7 +140,8 @@ typedef uint32_t sidestep_patch_shape;
 typedef struct sidestep_install_options {
     // `sizeof(sidestep_install_options)`.
     uint32_t size;
-    // `SIDESTEP_INSTALL_ALLOW_INNER_CALLS` and `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`.
+    // `SIDESTEP_INSTALL_ALLOW_INNER_CALLS`, `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`
+    // and `SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES`.
     uint32_t flags;
     // The shape of the patch.
     sidestep_patch_shape patch_shape;
@@ -157,8 +162,8 @@ typedef void (*sidestep_context_function)(struct sidestep_context *context, void
 typedef struct sidestep_context_hook_options {
     // `sizeof(sidestep_context_hook_options)`.
     uint32_t size;
-    // `SIDESTEP_INSTALL_ALLOW_INNER_CALLS`, `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`
-    // and `SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS`.
+    // `SIDESTEP_INSTALL_ALLOW_INNER_CALLS`, `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`,
+    // `SIDESTEP_INSTALL_WITHOUT_VECTOR_REGISTERS` and `SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES`.
     uint32_t flags;
     // The shape of the patch.
     sidestep_patch_shape patch_shape;
@@ -246,7 +251,21 @@ typedef struct sidestep_commit_options {
 #define SIDESTEP_STATUS_NO_PADDING 15
 
 // A failure this version of the header has no code for.
+// New codes are added after it, so its value never changes.
 #define SIDESTEP_STATUS_UNKNOWN 16
+
+// A branch in the target's function lands inside the bytes the patch overwrites.
+#define SIDESTEP_STATUS_BRANCH_INTO_PATCH 17
+
+// The branches of the target's function could not all be followed, so a branch might land inside the patch.
+// `SIDESTEP_INSTALL_ALLOW_UNCHECKED_BRANCHES` accepts such a target.
+#define SIDESTEP_STATUS_UNCHECKED_BRANCHES 18
+
+// The system runs the target while it dispatches an exception, so an exception gate there would fault again.
+#define SIDESTEP_STATUS_EXCEPTION_DISPATCH 19
+
+// The commit itself runs the target while the protocol has it gated.
+#define SIDESTEP_STATUS_USED_BY_COMMIT 20
 
 // The architecture's default shape.
 #define SIDESTEP_PATCH_SHAPE_DEFAULT 0

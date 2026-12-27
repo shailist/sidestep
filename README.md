@@ -11,6 +11,8 @@ Changes are planned without side effects, then applied all at once or not at all
 Detours and context hooks install, pause, resume and remove end to end.
 They have four patch shapes to choose from: `Rel32`, `ShortJumpToPadding`, `Absolute14` and `IndirectSlot`.
 Commits run under one of four thread-safety protocols: `PlainWrite`, `SuspendAndRelocate`, `SpinGate` and `ExceptionGate`.
+Planning refuses a target if a branch in its function lands inside the bytes the patch overwrites,
+and each gate refuses targets it cannot gate safely.
 C and C++ programs can do all of this through the C interface and the C++ wrapper.
 Not written yet: custom strategies from C and C++.
 sidestep never panics: a test checks that its static library has no code that can reach the panic handler.
@@ -19,7 +21,7 @@ The design is in [docs/design.md](docs/design.md).
 | Crate | Contents | State |
 |---|---|---|
 | `sidestep-core` | Transactions, plans, the hook handles, strategy traits, `NearPool`, `PlainWrite`, errors | Detours and context hooks done |
-| `sidestep-x64` | Decoding, relocation, stubs, context-hook entry code and patch shapes for x64 | Decoder, the four patch shapes and context hooks done |
+| `sidestep-x64` | Decoding, relocation, stubs, context-hook entry code, patch shapes and the code walker for x64 | Decoder, the four patch shapes, context hooks and the code walker done |
 | `sidestep-x64-generator` | Generates the decoder's tables from iced-x86's instruction definitions | Done |
 | `sidestep-windows` | System calls, the thread-safety protocols that need the OS, and the unwind-table function table | `NtdllExports`, the three coordinated protocols and `ImageUnwindTables` done |
 | `sidestep` | The public Rust crate | Wiring and end-to-end tests done |
