@@ -8,14 +8,19 @@
   :root {
     --bg: #ffffff; --card: #f6f6f6; --code: #f0f0f0; --fg: #0b0b0b; --muted: #5c5c5c; --border: rgba(11,11,11,0.12);
     --accent: #2a5bd7; --accent-fg: #ffffff;
-    --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --none: #d9d9d9;
+    --good: #0aac23; --good-ink: #ffffff; --warning: #fbb315; --warning-ink: #0b0b0b; --critical: #dc3c3d; --critical-ink: #ffffff;
+    --none: #d9d9d9; --none-ink: #5c5c5c;
     --mark: #9a6700;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #191919; --card: #222222; --code: #2a2a2a; --fg: #ececec; --muted: #a3a3a3; --border: rgba(255,255,255,0.12);
-      --accent: #6d97ff; --accent-fg: #0b0b0b; --none: #3a3a3a; --mark: #fbb315;
+      --accent: #6d97ff; --accent-fg: #0b0b0b; --mark: #fbb315;
+      /* Dark fills of each status hue, with the glyph in the hue: full-strength fills glare on a dark page. */
+      --good: #1e3d25; --good-ink: #74d97e; --warning: #3d3317; --warning-ink: #f2c04e; --critical: #47201f; --critical-ink: #f07b78;
+      --none: #262626; --none-ink: #777777;
     }
+    .versions div { box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 35%, transparent); }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -24,6 +29,8 @@
   h2 { font-size: 17px; margin: 36px 0 8px; }
   h3 { font-size: 14px; margin: 18px 0 4px; }
   p { margin: 0 0 10px; max-width: 900px; }
+  a { color: inherit; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 2px; }
+  a:hover { text-decoration-color: currentColor; }
   code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; }
   .lead { color: var(--muted); }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 10px; }
@@ -36,45 +43,61 @@
   .label { color: var(--muted); font-size: 12px; }
   .pill { border: 1px solid var(--border); background: none; color: var(--fg); border-radius: 999px; padding: 4px 11px; font: 12px ui-monospace, Consolas, monospace; cursor: pointer; transition: background .2s, color .2s; }
   .pill.on { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
-  .linkish { background: none; border: 0; color: var(--accent); cursor: pointer; font: inherit; padding: 0; }
+  .linkish { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0;
+             text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 2px; }
+  .linkish:hover { text-decoration-color: currentColor; }
   .legend { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: var(--muted); margin: 4px 0 12px; }
-  .legend .c { display: inline-flex; width: 18px; height: 16px; margin-right: 6px; vertical-align: -3px; cursor: default; }
+  .legend > span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend .c { width: 18px; height: 16px; cursor: default; }
   .count { font-size: 12px; color: var(--muted); margin: 0 0 8px; }
   .count b { color: var(--fg); }
   #mine { display: none; margin: 0 0 12px; }
   #mine.open { display: block; }
 
   .scroll { overflow-x: auto; padding-bottom: 6px; }
-  .grid { display: grid; gap: 3px; align-items: center; transition: grid-template-columns .35s ease; min-width: 0; }
-  .grid > * { min-width: 0; overflow: hidden; }
-  .group { text-align: center; font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 3px; white-space: nowrap; transition: opacity .25s; }
-  .shape { text-align: center; font-size: 10.5px; color: var(--muted); white-space: nowrap; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; transition: opacity .25s; }
+  /* Each row is its own flex box, so the browser lays out only the rows on screen (content-visibility).
+     Hiding a protocol animates flex-grow on its blocks; animating one grid's columns relaid out every cell on every frame. */
+  .grid { display: flex; flex-direction: column; gap: 3px; }
+  .item { content-visibility: auto; contain-intrinsic-size: auto 31px; }
+  .line { display: flex; align-items: center; }
+  .name { flex: 0 0 210px; min-width: 0; overflow: hidden; }
+  .pb { flex: 1 1 0; min-width: 0; margin-left: 6px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; overflow: hidden;
+        transition: flex-grow .3s ease, margin-left .3s ease, opacity .25s ease; }
+  .grid.hide-p0 .p0, .grid.hide-p1 .p1, .grid.hide-p2 .p2 { flex-grow: 0; margin-left: 0; opacity: 0; pointer-events: none; }
+  .group { grid-column: 1 / -1; text-align: center; font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 3px; white-space: nowrap; }
+  .shape { text-align: center; font-size: 10.5px; color: var(--muted); white-space: nowrap; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
   .fnh { font-size: 11px; color: var(--muted); font-weight: 600; }
   .fn { white-space: nowrap; text-overflow: ellipsis; cursor: pointer; padding: 1px 0; }
-  .fn b { font: 600 12.5px ui-monospace, Consolas, monospace; }
+  .fn b { display: block; overflow: hidden; text-overflow: ellipsis; font: 600 12.5px ui-monospace, Consolas, monospace; }
   .fn span { display: block; color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; }
-  .c { height: 28px; border-radius: 4px; cursor: pointer; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; color: #ffffff;
-       transition: opacity .25s, transform .15s, outline-color .15s; outline: 2px solid transparent; outline-offset: 1px; }
-  .c:hover { transform: scale(1.06); }
+  .c { height: 28px; border-radius: 4px; cursor: pointer; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700;
+       outline: 2px solid transparent; outline-offset: -2px; }
+  .c:hover { filter: brightness(1.15); }
   .c.sel { outline-color: var(--fg); }
-  .hidden { opacity: 0; pointer-events: none; }
-  .g { background: var(--good); }
-  .y { background: var(--warning); color: #0b0b0b; }
-  .r { background: var(--critical); }
-  .n { background: var(--none); color: var(--muted); }
+  .g { background: var(--good); color: var(--good-ink); }
+  .y { background: var(--warning); color: var(--warning-ink); }
+  .r { background: var(--critical); color: var(--critical-ink); }
+  .n { background: var(--none); color: var(--none-ink); }
   .more { margin: 12px 0; }
   .more button { background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 14px; font: inherit; cursor: pointer; }
 
-  .detail { grid-column: 1 / -1; overflow: hidden; max-height: 0; transition: max-height .35s ease; }
-  .detail.open { max-height: 2000px; }
+  .detail { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .3s ease; }
+  .detail > div { min-height: 0; overflow: hidden; }
+  .detail.open { grid-template-rows: 1fr; }
   .detail .box { margin: 4px 0 8px; padding: 12px 14px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; }
-  .detail h4 { margin: 0 0 8px; font-size: 13px; }
+  .detail h4 { margin: 0 0 8px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .close { background: none; border: 0; color: var(--muted); cursor: pointer; font: inherit; padding: 0 4px; }
+  .close:hover { color: var(--fg); }
   .versions { display: grid; gap: 2px; margin: 0 0 2px; }
   .versions div { height: 16px; border-radius: 2px; }
   .vlabels { display: grid; gap: 2px; font-size: 9px; color: var(--muted); text-align: center; margin: 0 0 10px; white-space: nowrap; }
-  .reason { font-size: 12.5px; margin: 3px 0; white-space: normal; }
-  .reason .c { display: inline-flex; width: 14px; height: 14px; font-size: 9px; margin-right: 6px; vertical-align: -2px; cursor: default; }
-  .reason small { color: var(--muted); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; }
+  .card { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; }
+  .card.wide { grid-column: 1 / -1; }
+  .card > b { display: block; font-size: 12.5px; margin-bottom: 6px; }
+  .reason { display: flex; gap: 6px; align-items: baseline; font-size: 12.5px; margin: 4px 0 0; max-width: none; white-space: normal; }
+  .reason .c { flex: none; width: 14px; height: 14px; font-size: 9px; cursor: default; transform: translateY(2px); }
+  .reason .in, .reason small { color: var(--muted); }
 
   .method { margin-top: 18px; padding: 14px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; }
   .method h3 { margin: 0 0 4px; }
@@ -85,7 +108,7 @@
   .asm .region { color: var(--muted); margin-top: 6px; }
   .asm em { font-style: normal; color: var(--mark); }
   .asm .note { white-space: normal; font-family: system-ui, sans-serif; color: var(--muted); }
-  #tip { position: fixed; pointer-events: none; background: var(--fg); color: var(--bg); font-size: 12px; padding: 4px 8px; border-radius: 4px; opacity: 0; transition: opacity .1s; z-index: 10; max-width: 420px; }
+  #tip { position: fixed; left: 0; top: 0; pointer-events: none; background: var(--fg); color: var(--bg); font-size: 12px; padding: 4px 8px; border-radius: 4px; opacity: 0; transition: opacity .1s; z-index: 10; max-width: 420px; }
   dl { margin: 0; } dt { font-weight: 600; margin-top: 10px; } dd { margin: 2px 0 0 0; max-width: 900px; }
   table.about { border-collapse: collapse; font-size: 13px; margin: 6px 0 12px; }
   table.about td, table.about th { border-bottom: 1px solid var(--border); padding: 3px 12px 3px 0; text-align: right; }
@@ -216,13 +239,17 @@ function describe(reason) {
   return s;
 }
 
-function columns() {
-  const parts = ["minmax(170px, 230px)"];
-  for (let p = 0; p < 3; p++) {
-    parts.push(state.shown[p] ? "6px" : "0px");
-    for (let s = 0; s < 4; s++) parts.push(state.shown[p] ? "minmax(36px, 1fr)" : "0px");
-  }
-  return parts.join(" ");
+/** Shows or hides the protocol blocks; four 36-pixel cells per shown protocol set the width the grid scrolls at. */
+function layout() {
+  const grid = $("grid");
+  for (let p = 0; p < 3; p++) grid.classList.toggle("hide-p" + p, !state.shown[p]);
+  grid.style.minWidth = `${210 + state.shown.filter(Boolean).length * 159}px`;
+}
+
+function blocks(content) {
+  let h = "";
+  for (let p = 0; p < 3; p++) h += `<div class="pb p${p}">${content(p)}</div>`;
+  return h;
 }
 
 function mineSet() {
@@ -245,26 +272,19 @@ function build() {
   const rows = filtered();
   visible = rows.slice(0, state.limit);
   $("count").innerHTML = `<b>${rows.length.toLocaleString()}</b> of ${DATA.rows.length.toLocaleString()} functions`;
-  let h = `<div></div>`;
-  for (let p = 0; p < 3; p++) h += `<div></div><div class="group${state.shown[p] ? "" : " hidden"}" data-p="${p}" style="grid-column: span 4">${DATA.protocols[p]}</div>`;
-  h += `<div class="fnh">Function</div>`;
-  for (let p = 0; p < 3; p++) {
-    h += `<div></div>`;
-    for (let s = 0; s < 4; s++) h += `<div class="shape${state.shown[p] ? "" : " hidden"}" data-p="${p}" data-s="${s}" data-tip="${DATA.shapes[s]} under ${DATA.protocols[p]}: click for its patch">${SHAPE_LABELS[DATA.shapes[s]]}</div>`;
-  }
+  let h = `<div class="line"><div class="name"></div>${blocks(p => `<div class="group">${DATA.protocols[p]}</div>`)}</div>`;
+  h += `<div class="line"><div class="name fnh">Function</div>${blocks(p => DATA.shapes.map((shape, s) =>
+    `<div class="shape" data-p="${p}" data-s="${s}" data-tip="${shape} under ${DATA.protocols[p]}: click for its patch">${SHAPE_LABELS[shape]}</div>`).join(""))}</div>`;
   visible.forEach((row, i) => {
-    h += `<div class="fn" data-row="${i}"><b>${esc(row[0])}</b><span>${esc(row[1])}${row[2] ? " · " + esc(row[2]) : ""}</span></div>`;
-    for (let p = 0; p < 3; p++) {
-      h += `<div></div>`;
-      for (let s = 0; s < 4; s++) {
-        const v = rowVerdict(row, p * 4 + s);
-        h += `<div class="c ${v}${state.shown[p] ? "" : " hidden"}" data-p="${p}" data-s="${s}" data-row="${i}" data-tip="${esc(row[0])} · ${DATA.protocols[p]} · ${DATA.shapes[s]}: ${VERDICT[v]}">${GLYPH[v]}</div>`;
-      }
-    }
-    h += `<div class="detail" id="d${i}"><div class="box"></div></div>`;
+    h += `<div class="item"><div class="line"><div class="name fn" data-row="${i}"><b>${esc(row[0])}</b><span>${esc(row[1])}${row[2] ? " · " + esc(row[2]) : ""}</span></div>`;
+    h += blocks(p => DATA.shapes.map((shape, s) => {
+      const v = rowVerdict(row, p * 4 + s);
+      return `<div class="c ${v}" data-p="${p}" data-s="${s}" data-row="${i}" data-tip="${esc(row[0])} · ${DATA.protocols[p]} · ${shape}: ${VERDICT[v]}">${GLYPH[v]}</div>`;
+    }).join(""));
+    h += `</div><div class="detail" id="d${i}"><div><div class="box"></div></div></div></div>`;
   });
   $("grid").innerHTML = h;
-  $("grid").style.gridTemplateColumns = columns();
+  layout();
   $("more").innerHTML = rows.length > state.limit ? `<button id="show-more">Show ${Math.min(200, rows.length - state.limit)} more</button>` : "";
   if (state.open) {
     const i = visible.indexOf(state.open.row);
@@ -272,49 +292,64 @@ function build() {
   }
 }
 
-/** Groups consecutive versions whose reasons are the same. */
-function versionGroups(row, column) {
-  const labels = DATA.versions, groups = [];
+/** The versions each reason of a column occurs in: [[reason, [[version, count, builds of the version], ...]], ...], safe first, then by build count. */
+function reasonVersions(row, column) {
+  const byReason = new Map();
   for (const entry of row[3]) {
     const cell = cellOf(entry, column);
-    const key = JSON.stringify(cell);
-    const last = groups[groups.length - 1];
-    if (last && last.key === key && last.to === entry[0] - 1) { last.to = entry[0]; continue; }
-    groups.push({ key, from: entry[0], to: entry[0], cell });
+    const total = cell.reduce((sum, [, count]) => sum + count, 0);
+    for (const [reason, count] of cell) {
+      if (!byReason.has(reason)) byReason.set(reason, []);
+      byReason.get(reason).push([entry[0], count, total]);
+    }
   }
-  return groups.map(g => ({ ...g, label: g.from === g.to ? labels[g.from] : `${labels[g.from]} to ${labels[g.to]}` }));
+  const builds = items => items.reduce((sum, [, count]) => sum + count, 0);
+  return [...byReason].sort(([a, x], [b, y]) => (DATA.reasons[b] === "ok") - (DATA.reasons[a] === "ok") || builds(y) - builds(x));
 }
 
-function reasonLines(cell) {
-  const total = cell.reduce((sum, [, count]) => sum + count, 0);
-  return cell.map(([reason, count]) => {
+/** Lists versions, merging consecutive ones whose every build has the reason, and counting the builds of the others. */
+function versionList(items) {
+  const labels = DATA.versions, parts = [];
+  let run = null;
+  const flush = () => { if (run) parts.push(run[0] === run[1] ? labels[run[0]] : `${labels[run[0]]} to ${labels[run[1]]}`); run = null; };
+  for (const [version, count, total] of items) {
+    if (count === total && run && run[1] === version - 1) { run[1] = version; continue; }
+    flush();
+    if (count === total) run = [version, version];
+    else parts.push(`${labels[version]} <small>(${count} of ${total} builds)</small>`);
+  }
+  flush();
+  return parts.join(", ");
+}
+
+function card(row, p, s, wide) {
+  const column = p * 4 + s, n = DATA.versions.length;
+  const byVersion = new Map(row[3].map(entry => [entry[0], verdictOf(cellOf(entry, column))]));
+  let h = wide ? `<div class="card wide">` : `<div class="card"><b>${DATA.protocols[p]} · ${DATA.shapes[s]}</b>`;
+  h += `<div class="versions" style="grid-template-columns: repeat(${n}, 1fr)">${DATA.versions.map((_, k) => `<div class="${byVersion.get(k) || "n"}" data-tip="${DATA.versions[k]}: ${VERDICT[byVersion.get(k) || "n"]}"></div>`).join("")}</div>`;
+  if (wide) h += `<div class="vlabels" style="grid-template-columns: repeat(${n}, 1fr)">${DATA.versions.map(x => `<span>${x}</span>`).join("")}</div>`;
+  for (const [reason, items] of reasonVersions(row, column)) {
     const v = DATA.reasons[reason] === "ok" ? "g" : "r";
-    return `<span class="c ${v}">${GLYPH[v]}</span>${describe(reason)} <small>(${count === total ? (count === 1 ? "the only build" : `all ${count} builds`) : `${count} of ${total} builds`})</small>`;
-  });
+    h += `<p class="reason"><span class="c ${v}">${GLYPH[v]}</span><span>${describe(reason)}<span class="in"> · ${versionList(items)}</span></span></p>`;
+  }
+  return h + `</div>`;
 }
 
 function showDetail(i, cells) {
   const row = visible[i];
   state.open = { row, cells };
   const d = $("d" + i);
-  const n = DATA.versions.length;
-  let h = `<h4>${esc(row[0])}: ${cells.length === 1 ? DATA.protocols[cells[0][0]] + " · " + DATA.shapes[cells[0][1]] : "every visible column"}</h4>`;
-  for (const [p, s] of cells) {
-    const column = p * 4 + s;
-    if (cells.length > 1) h += `<p class="reason"><b>${DATA.protocols[p]} · ${DATA.shapes[s]}</b></p>`;
-    if (cells.length === 1) {
-      const byVersion = new Map(row[3].map(entry => [entry[0], verdictOf(cellOf(entry, column))]));
-      h += `<div class="versions" style="grid-template-columns: repeat(${n}, 1fr)">${DATA.versions.map((_, k) => `<div class="${byVersion.get(k) || "n"}" data-tip="${DATA.versions[k]}: ${VERDICT[byVersion.get(k) || "n"]}"></div>`).join("")}</div>`;
-      h += `<div class="vlabels" style="grid-template-columns: repeat(${n}, 1fr)">${DATA.versions.map(x => `<span>${x}</span>`).join("")}</div>`;
-    }
-    for (const group of versionGroups(row, column)) {
-      const lines = reasonLines(group.cell);
-      h += `<p class="reason">${group.label}:</p>` + lines.map(l => `<p class="reason" style="margin-left: 14px">${l}</p>`).join("");
-    }
-  }
+  let h = `<h4><span>${esc(row[0])}: ${cells.length === 1 ? DATA.protocols[cells[0][0]] + " · " + DATA.shapes[cells[0][1]] : "every visible column"}</span><button class="close" data-tip="Close">✕</button></h4>`;
+  h += `<div class="cards">${cells.map(([p, s]) => card(row, p, s, cells.length === 1)).join("")}</div>`;
   d.querySelector(".box").innerHTML = h;
   document.querySelectorAll(".detail.open").forEach(x => { if (x !== d) x.classList.remove("open"); });
   d.classList.add("open");
+}
+
+function closeDetail() {
+  state.open = null;
+  document.querySelectorAll(".detail.open").forEach(x => x.classList.remove("open"));
+  document.querySelectorAll(".c.sel").forEach(x => x.classList.remove("sel"));
 }
 
 function listingHtml(lines) {
@@ -378,8 +413,9 @@ function init() {
 }
 
 document.addEventListener("click", e => {
-  const t = e.target.closest("[data-toggle],.c,.fn,.shape,#show-more,#all,#only-mine,#edit-mine,#jumps,#inner");
+  const t = e.target.closest("[data-toggle],.c,.fn,.shape,.close,#show-more,#all,#only-mine,#edit-mine,#jumps,#inner");
   if (!t) return;
+  if (t.classList.contains("close")) { closeDetail(); return; }
   if (t.id === "show-more") { state.limit += 200; build(); return; }
   if (t.id === "all" || t.id === "only-mine") {
     state.mineOnly = t.id === "only-mine";
@@ -397,15 +433,18 @@ document.addEventListener("click", e => {
     state.shown[k] = !state.shown[k];
     store.set("protocols", state.shown);
     protocolToggles();
-    document.querySelectorAll(`#grid [data-p="${k}"]`).forEach(x => x.classList.toggle("hidden", !state.shown[k]));
-    $("grid").style.gridTemplateColumns = columns();
+    layout();
     return;
   }
+  const open = state.open && visible[+t.dataset.row] === state.open.row ? state.open.cells : null;
   if (t.classList.contains("c") && t.dataset.row !== undefined) {
+    if (open && t.classList.contains("sel")) { closeDetail(); return; }
     document.querySelectorAll(".c.sel").forEach(x => x.classList.remove("sel"));
     t.classList.add("sel");
     showDetail(+t.dataset.row, [[+t.dataset.p, +t.dataset.s]]);
   } else if (t.classList.contains("fn")) {
+    if (open && open.length > 1) { closeDetail(); return; }
+    document.querySelectorAll(".c.sel").forEach(x => x.classList.remove("sel"));
     const cells = [];
     for (let p = 0; p < 3; p++) if (state.shown[p]) for (let s = 0; s < 4; s++) cells.push([p, s]);
     showDetail(+t.dataset.row, cells);
@@ -423,7 +462,7 @@ document.addEventListener("mouseover", e => {
   if (!t) { tip.style.opacity = 0; return; }
   tip.textContent = t.dataset.tip; tip.style.opacity = 1;
 });
-document.addEventListener("mousemove", e => { const tip = $("tip"); tip.style.left = (e.clientX + 12) + "px"; tip.style.top = (e.clientY + 14) + "px"; });
+document.addEventListener("mousemove", e => { $("tip").style.transform = `translate(${e.clientX + 12}px, ${e.clientY + 14}px)`; });
 
 init();
 </script>
