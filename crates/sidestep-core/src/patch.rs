@@ -15,6 +15,8 @@ pub struct PatchWrite {
     pub new: PatchBytes,
     /// The length of the first instruction in `expected`.
     /// Gating protocols gate this instruction and wait for threads to leave the bytes after it.
+    /// It is 0 for bytes that threads reach only through another write in the same commit, such as a padding jump;
+    /// see [`PatchWrite::is_entered_directly`].
     pub first_instruction_len: usize,
     /// An address that runs the same code as `address` does both before and after the write.
     /// A thread that arrives at `address` while the write is in progress can continue here instead;
@@ -22,9 +24,22 @@ pub struct PatchWrite {
     pub equivalent_code: u64,
 }
 
+impl PatchWrite {
+    /// Whether threads can arrive at `address` directly, as they arrive at a hooked function.
+    ///
+    /// When they can, `expected` and `new` both start an instruction there,
+    /// so a thread stopped exactly at `address` may stay.
+    /// When they cannot, the bytes are reached only through another write in the same commit;
+    /// protocols then treat every byte, `address` included, as one that no thread may be on during the write.
+    pub const fn is_entered_directly(&self) -> bool {
+        self.first_instruction_len != 0
+    }
+}
+
 /// An instruction whose code moves when the patches are written.
 ///
 /// A thread stopped at `from` can continue at `to` and run the same instructions.
+/// For a removal, `from` can also be a padding jump that is about to be restored, and `to` the stub it jumps to.
 /// Protocols that move threads, such as suspend-and-relocate, use these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadMove {

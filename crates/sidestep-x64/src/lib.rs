@@ -32,7 +32,7 @@ pub mod shape;
 pub use context::Context;
 pub use decode::{Instruction, decode, decode_covering};
 pub use relocate::relocate;
-pub use shape::Rel32;
+pub use shape::{Absolute14, IndirectSlot, Rel32, ShortJumpToPadding};
 
 use alloc::vec::Vec;
 use sidestep_core::arch::{

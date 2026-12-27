@@ -7,7 +7,8 @@
 //! Implementations must not allocate or take locks another thread can hold:
 //! these methods run inside commit windows, while other threads are suspended.
 
-use crate::{AddressRange, Result};
+use crate::{AddressRange, Error, ErrorKind, Result, fallible};
+use alloc::vec::Vec;
 
 /// Access rights of a range of memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,4 +145,31 @@ pub trait SystemCalls {
 
     /// Gives the rest of the calling thread's time slice to other threads.
     fn yield_now(&self);
+}
+
+/// Reads up to `len` bytes at `address`, stopping at the first byte that is not committed and readable.
+///
+/// Fails with [`ErrorKind::InvalidArgument`] if not even the first byte is readable.
+/// It allocates, so it is for planning, never for a commit window.
+pub fn read_memory(system: &dyn SystemCalls, address: u64, len: usize) -> Result<Vec<u8>> {
+    let mut code = fallible::vec_with_capacity(len)?;
+    let mut next = address;
+    while code.len() < len {
+        let region = system.query(next)?;
+        if region.state != RegionState::Committed || !region.protection.is_readable() || region.range.end <= next {
+            break;
+        }
+        let wanted = len.saturating_sub(code.len()) as u64;
+        let available = region.range.end.saturating_sub(next).min(wanted);
+        for offset in 0..available {
+            // SAFETY: the byte is in a committed, readable region; `next + offset` is below the region's end.
+            let byte = unsafe { core::ptr::read_volatile(next.wrapping_add(offset) as *const u8) };
+            fallible::push(&mut code, byte)?;
+        }
+        next = next.saturating_add(available);
+    }
+    if code.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidArgument).at(address));
+    }
+    Ok(code)
 }

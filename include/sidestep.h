@@ -129,7 +129,7 @@ typedef struct sidestep_instance_options {
     uint32_t size;
 } sidestep_instance_options;
 
-// A built-in patch shape: `SIDESTEP_PATCH_SHAPE_DEFAULT` or `SIDESTEP_PATCH_SHAPE_REL32`.
+// A built-in patch shape: one of the `SIDESTEP_PATCH_SHAPE_` values.
 typedef uint32_t sidestep_patch_shape;
 
 // Options for `sidestep_install_detour`.
@@ -143,6 +143,11 @@ typedef struct sidestep_install_options {
     // How many jumps to follow from the given target before hooking; 0 hooks the given address itself.
     // Counts only with `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`; the default is 16.
     uint32_t max_jumps_followed;
+    // An address for the patch shape: where `SIDESTEP_PATCH_SHAPE_SHORT_JUMP_TO_PADDING` puts its padding jump,
+    // or where `SIDESTEP_PATCH_SHAPE_INDIRECT_SLOT` puts its pointer slot. Null for none.
+    // Other shapes refuse an address.
+    // The memory must stay mapped while the hook is installed, and only the patch may use it meanwhile.
+    void *patch_shape_address;
 } sidestep_install_options;
 
 // A context hook's callback, called on the thread that reached the target.
@@ -165,6 +170,8 @@ typedef struct sidestep_context_hook_options {
     // including when the install call itself fails; never called once the hook is committed.
     // May be null.
     void (*destroy_user_data)(void *user_data);
+    // An address for the patch shape, as in `sidestep_install_options`.
+    void *patch_shape_address;
 } sidestep_context_hook_options;
 
 // A thread-safety protocol: one of the `SIDESTEP_PROTOCOL_` values.
@@ -235,14 +242,33 @@ typedef struct sidestep_commit_options {
 // A call inside the bytes the patch overwrites, other than the last instruction, would return into the patch.
 #define SIDESTEP_STATUS_INNER_CALL 14
 
+// A patch shape that jumps through padding found no padding it could use near the target.
+#define SIDESTEP_STATUS_NO_PADDING 15
+
 // A failure this version of the header has no code for.
-#define SIDESTEP_STATUS_UNKNOWN 15
+#define SIDESTEP_STATUS_UNKNOWN 16
 
 // The architecture's default shape.
 #define SIDESTEP_PATCH_SHAPE_DEFAULT 0
 
 // A 5-byte `jmp rel32` to a stub within 2 GB of the target.
 #define SIDESTEP_PATCH_SHAPE_REL32 1
+
+// A 2-byte `jmp rel8` to a 5-byte `jmp rel32` in padding near the target,
+// for targets whose first instruction is short.
+// The padding is at `patch_shape_address` if it is set.
+// Otherwise it is the last 5 bytes of the gap between the target and the end of the nearest function before it,
+// found in the image's unwind table; the gap must hold only `int3` and `nop` instructions.
+// Removal restores the padding.
+#define SIDESTEP_PATCH_SHAPE_SHORT_JUMP_TO_PADDING 2
+
+// A 14-byte `jmp [rip+0]` followed by the stub's address: the stub may be anywhere, but the patch is the longest.
+#define SIDESTEP_PATCH_SHAPE_ABSOLUTE14 3
+
+// A 6-byte `jmp [rip+rel32]` through an 8-byte pointer slot within 2 GB of the target.
+// The slot is at `patch_shape_address` if it is set; the commit stores the stub's address there,
+// and removal restores it. Otherwise the slot is the hook's own switch.
+#define SIDESTEP_PATCH_SHAPE_INDIRECT_SLOT 4
 
 // Suspend other threads, move any thread inside the overwritten bytes to its copy in the trampoline,
 // write, and resume. Works on every target; the default.

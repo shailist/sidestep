@@ -23,6 +23,9 @@ pub trait GateEvents {
 /// gate each write's first instruction with `gate`,
 /// wait until every other thread has been seen outside the bytes after the first instruction,
 /// write those bytes, then replace each gate with the first bytes of its patch in one atomic write.
+/// A write whose `first_instruction_len` is 0, such as a padding jump, gets no gate:
+/// threads reach it only through another write's gated instruction,
+/// so the wait covers all of its bytes, and they are written with the bytes after the gates.
 /// If a thread stays inside past `timeout`, the gates are removed and the bytes left as they were.
 ///
 /// Nothing after the first gate is written allocates or takes a lock:
@@ -41,7 +44,7 @@ pub unsafe fn gated_write(
     if !matches!(gate.len(), 1 | 2) {
         return Err(Error::new(ErrorKind::InvalidArgument));
     }
-    for write in writes {
+    for write in writes.iter().filter(|write| write.is_entered_directly()) {
         if write.first_instruction_len < gate.len() || write.new.len() < gate.len() {
             return Err(Error::new(ErrorKind::Unsupported).at(write.address));
         }
@@ -66,13 +69,13 @@ pub unsafe fn gated_write(
         }
     }
 
-    for write in writes {
+    for write in writes.iter().filter(|write| write.is_entered_directly()) {
         // SAFETY: the range is writable, and replacing the start of the first instruction with the gate is what the protocol does.
         unsafe { store_atomically(write.address, gate) };
     }
 
     if let Err(error) = wait_until_clear(system, writes, timeout) {
-        for write in writes {
+        for write in writes.iter().filter(|write| write.is_entered_directly()) {
             // SAFETY: puts back the bytes the gate replaced; nothing else has been written.
             unsafe { store_atomically(write.address, prefix(&write.expected, gate.len())) };
         }
@@ -82,12 +85,13 @@ pub unsafe fn gated_write(
     }
 
     for write in writes {
-        for (offset, &byte) in write.new.as_slice().iter().enumerate().skip(gate.len()) {
-            // SAFETY: no thread is inside these bytes or can reach them past the gate.
+        let gated_len = if write.is_entered_directly() { gate.len() } else { 0 };
+        for (offset, &byte) in write.new.as_slice().iter().enumerate().skip(gated_len) {
+            // SAFETY: no thread is inside these bytes or can reach them past the gates.
             unsafe { core::ptr::write_volatile(write.address.wrapping_add(offset as u64) as *mut u8, byte) };
         }
     }
-    for write in writes {
+    for write in writes.iter().filter(|write| write.is_entered_directly()) {
         // SAFETY: the rest of the patch is in place, so the patch becomes whole in this one write.
         unsafe { store_atomically(write.address, prefix(&write.new, gate.len())) };
     }
@@ -147,7 +151,7 @@ unsafe fn store_atomically(address: u64, bytes: &[u8]) {
 
 /// Waits until every thread other than the caller has been seen outside the bytes after each write's first instruction.
 ///
-/// A thread seen outside cannot go back in: the only way in is through the gated first instruction.
+/// A thread seen outside cannot go back in: the only way in is through a gated first instruction.
 fn wait_until_clear(system: &dyn SystemCalls, writes: &[PatchWrite], timeout: Duration) -> Result<()> {
     let deadline = system.now().saturating_add((timeout.as_nanos() / 100) as u64);
     let me = system.current_thread_id();

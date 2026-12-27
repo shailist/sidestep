@@ -84,13 +84,14 @@ Step 4 happens in `commit()`.
    Following a chain is a generic step: it handles code that another hook already redirected and import thunks that are plain jumps, in the same way.
 2. **Plan.** Decode the instructions at the target, ask the patch-shape strategy for a patch, and work out how the instructions the patch overwrites are rewritten to run from the trampoline.
    Optionally, check the function's bounds from its unwind data (`.pdata`) and refuse the plan if any branch in the function lands inside the overwritten bytes.
+   This check is planned for a later step (Q51).
 3. **Prepare.** Ask the memory strategy for memory near the target, build the stub and the trampoline in it, and allocate everything the commit window will need (see Critical Paths).
    The result is a plan the caller can inspect: the patch shape and bytes, the relocated instructions, the jump chain, and what the commit will do.
 4. **Commit.** Check that every target still holds the bytes the plan was made from, then write every patch under the transaction's thread-safety protocol.
    Either every patch is written or none is; on failure, the protocol rolls back what it wrote.
 5. **Pause and resume.** Point the stub's switch at the trampoline (paused) or at the detour or context stub (active), with one atomic 8-byte write.
    No code is patched and no other thread is touched.
-6. **Remove.** Restore the original bytes under a thread-safety protocol.
+6. **Remove.** Restore the original bytes, and the padding or pointer slot the patch shape wrote, if any, under a thread-safety protocol.
    By default the stub and trampoline stay allocated, so a detour still running can keep calling the original; reinstalling a hook on the same target reuses them.
 
 The check in step 4 also covers a race between two committers on the same target, whoever they are:
@@ -165,9 +166,33 @@ a caller who wants different protocols uses separate transactions.
 | Built-in | Bytes overwritten | Jumps to | Notes |
 |---|---|---|---|
 | `Rel32` | 5 (`E9 rel32`) | stub within ±2 GB | The default. |
-| `ShortJumpToPadding` | 2 (`EB rel8`) | a 5-byte `E9 rel32` placed in padding within ±127 bytes | For targets whose first instruction is short. The caller may give the padding address; otherwise the strategy searches for a run of `int3` (`CC`) or `nop` bytes before or after the target. |
+| `ShortJumpToPadding` | 2 (`EB rel8`) | a 5-byte `E9 rel32` in padding within reach of the short jump, which goes on to the stub | For targets whose first instruction is short. The caller may give the padding address; otherwise the shape searches for padding before the target. |
 | `Absolute14` | 14 (`FF 25 00000000` and an 8-byte address) | stub anywhere | Needs no memory near the target, but overwrites the most bytes. |
-| `IndirectSlot` | 6 (`FF 25 rel32`) | an 8-byte pointer slot within ±2 GB | The caller may give the slot's address. |
+| `IndirectSlot` | 6 (`FF 25 rel32`) | an 8-byte pointer slot within ±2 GB | The caller may give the slot's address, and the slot then holds the stub's address. Otherwise the slot is the hook's own switch, so calls skip the stub. |
+
+The caller gives a shape its address with the install option `patch_shape_address`;
+the C interface has the same field at the end of its option structures (Q50).
+Shapes stay stateless `&'static` values, and a shape that takes no address refuses one when the transaction is prepared.
+
+`ShortJumpToPadding` looks for padding with a function table, a strategy that answers where the functions around an address are (Q52).
+`ImageUnwindTables` in `sidestep-windows`, the built-in table, reads the unwind table (`.pdata`) of the image that holds the target.
+Each entry's end is where a function's last instruction ends.
+The padding is the gap between the end of the nearest function before the target and the target itself (Q48).
+That gap qualifies only if it decodes, from that end, as whole `int3` and `nop` instructions, and holds at least 5 bytes;
+the shape then writes its jump over the last 5.
+Decoding from a function's end means that every byte in the gap is part of a padding instruction,
+never the last bytes of a jump's displacement.
+A target in the middle of a function the table describes has no such gap,
+and neither does code outside any image, such as JIT code.
+ntdll's system-call stubs need no special case:
+each stub's unwind entry ends before the 8-byte `nop` that pads it to 32 bytes, so the stub after it finds that `nop` as its padding.
+On Windows 11 build 26300, the search found padding for 84% of ntdll's exported functions, 85% of kernelbase's, 59% of user32's and 48% of ucrtbase's.
+
+The padding jump and a caller's pointer slot are the patch's extra area.
+Commits write it before the patch at the target can lead there, and check its bytes as they check the target's.
+Removal restores it (Q49).
+Threads reach the extra area only through the patch at the target,
+so the protocols treat it as bytes no thread may be on while it is written; see Thread Safety.
 
 A patch shape may refuse a target, for example when no padding is in range.
 The plan then reports why, and the caller can try another shape.
@@ -180,7 +205,7 @@ Removal uses the same protocols in reverse.
 | Built-in | How it works | Cost and limits |
 |---|---|---|
 | `PlainWrite` | Writes the patches and does nothing about other threads. | The caller guarantees that no other thread runs the targets, for example before the process's other threads start. |
-| `SuspendAndRelocate` | Suspends other threads until a full pass finds none left, moves any thread whose instruction pointer is inside overwritten bytes to the matching instruction in the trampoline, writes the patches, then resumes the threads. On removal, threads in the trampoline stay there, because it stays allocated. | Suspends every other thread by default; the caller may name threads to suspend or to ignore. Touches every suspended thread's context. |
+| `SuspendAndRelocate` | Suspends other threads until a full pass finds none left, moves any thread whose instruction pointer is inside overwritten bytes to the matching instruction in the trampoline, writes the patches, then resumes the threads. On removal, threads in the trampoline stay there, because it stays allocated, and a thread on a padding jump moves to the stub. | Suspends every other thread by default; the caller may name threads to suspend or to ignore. Touches every suspended thread's context. |
 | `SpinGate` | Atomically writes a 2-byte jump to itself (`EB FE`) at the target, so arriving threads loop there. Waits until it has seen every thread outside the rest of the overwritten bytes, writes those bytes, then atomically replaces the gate with the start of the patch. | Suspends nothing and raises no exceptions. Needs a first instruction of at least 2 bytes, whose first 2 bytes lie in one cache line. Gives up after a timeout (1 second by default) and removes the gates. |
 | `ExceptionGate` | The same steps as `SpinGate`, with a 1-byte `hlt` as the gate; a vectored exception handler sends threads that hit it to the trampoline. | Works on 1-byte first instructions, and gated threads do not spin. Needs a process-wide exception handler and a lock-free table of gates. Anti-cheat products may watch exceptions. |
 
@@ -198,6 +223,12 @@ These findings shaped the code:
   so the handler sees an access violation at an active gate.
   It therefore redirects any fault at an active gate whose byte is `hlt`, whichever form the kernel reported.
   In about 1 run in 26, the stress tests crashed this way, and `GateHandler.tla` finds the crash in the earlier handler.
+- A removal restores a padding jump while a thread may be on it.
+  The gates therefore wait until no thread is on the padding jump, and suspend-and-relocate moves such a thread to the stub, where the jump would have taken it.
+  `Gate.tla` and `SuspendAndRelocate.tla` check removals with a padding jump,
+  and their `Broken` configurations, which skip that wait or move, run the restored `int3`.
+  With the wait and the move removed from the code, the padding stress tests crashed with a breakpoint exception in 2 of 5 runs;
+  with them in place, 40 runs passed.
 - Every protocol but `PlainWrite` reads other threads' registers during the commit, and the read waits until the thread runs.
   A thread that is ready but preempted answers only when it next gets a processor.
   On a 20-processor machine, reading one busy thread's registers took 11 µs on average with 10 busy threads,
@@ -206,7 +237,7 @@ These findings shaped the code:
 
 ### Memory
 
-The memory strategy provides executable memory for stubs and trampolines, and data memory for switches and pointer slots.
+The memory strategy provides executable memory for stubs and trampolines, and data memory for switches.
 Its built-in implementation, `NearPool`, allocates whole pages within ±2 GB of each target and divides them among hooks, so most hooks cost tens of bytes, never 64 KB each.
 
 ### Memory Reclamation
@@ -327,7 +358,7 @@ Rust callers who use the crates directly keep their own allocator and panic sett
 
 ## Interfaces
 
-These examples show the shape of each interface; `ShortJumpToPadding` does not exist yet.
+These examples show the shape of each interface.
 
 Rust:
 
@@ -342,7 +373,7 @@ unsafe extern "system" fn my_create_file(name: PCWSTR, access: u32, /* ... */) -
 let hooks = sidestep::new(NtdllExports::resolve()?, NearPool::new())?;
 let mut tx = hooks.transaction();
 tx.install(&CREATE_FILE, create_file_w, my_create_file)?
-    .patch_shape(ShortJumpToPadding::search());
+    .patch_shape(&SHORT_JUMP_TO_PADDING);
 static TAP: ContextHook = ContextHook::new();
 tx.install_context_hook(&TAP, tap_site, |ctx: &mut Context| {
     let text = ctx.rbx as *const u8;
@@ -393,9 +424,9 @@ It moves to C++20 only if C++20 turns out to give a clear advantage, such as con
 | Crate | Contents | Depends on |
 |---|---|---|
 | `sidestep-core` | Transactions, plans, strategy traits, the hook model and errors, plus the two built-in strategies that need nothing but the system-call strategy: `NearPool` and `PlainWrite`. No architecture or OS code. | `spin`, for locks that work without `std` |
-| `sidestep-x64` | Decoding, relocation, and stub and patch generation for x64. | core; iced-x86 in tests |
+| `sidestep-x64` | Decoding, relocation, stub generation and the patch shapes for x64. | core; iced-x86 in tests |
 | `sidestep-x64-generator` | Generates the x64 decoder's tables from iced-x86's instruction definitions, which it holds with their licence. Run by hand. | |
-| `sidestep-windows` | Memory, threads, system calls and the thread-safety protocols. | core |
+| `sidestep-windows` | Memory, threads, system calls, the thread-safety protocols, and the function table read from images' unwind tables. | core |
 | `sidestep` | The public Rust crate: wires in the defaults for the current target. | all three above |
 | `sidestep-ffi` | The C interface: the `extern "C"` functions and the types of the C header, which cbindgen generates as `include/sidestep.h`. | sidestep |
 | `sidestep-c` | The static library that C and C++ programs link, `sidestep_c.lib`: the C interface, the global allocator and the panic handler. | sidestep, sidestep-ffi |
@@ -415,7 +446,7 @@ Formal verification targets the parts where a proof is cheap and a bug is costly
   and the absence of panics at the C ABI.
   Kani runs on Linux and macOS, so these proofs run in a Linux CI job and locally under WSL.
   For that to work, the pure crates (`sidestep-core`, and the planning parts of `sidestep-x64`) are kept free of OS code.
-- **TLA+** models of the three coordinated thread-safety protocols and of the pause switch, written before their code.
+- **TLA+** models of the three coordinated thread-safety protocols, for installs and for removals that restore a padding jump, and of the pause switch, written before their code.
   The CPU's behaviour when one thread modifies code another thread runs is an assumption of these models, stated explicitly, never a result.
 - **loom** for sidestep's own atomics, and **Miri** on the pure crates.
 
@@ -428,7 +459,8 @@ Testing covers what proofs cannot:
 
 - Differential testing of the relocator in the Unicorn CPU emulator: run each original instruction block and its relocated copy from many random register and memory states, and compare the results.
 - A corpus of real prologues (ntdll, kernel32, vcruntime, and large third-party programs) run through the planner.
-- In-process stress tests that install, pause, resume and remove hooks while other threads call the targets in tight loops.
+- In-process stress tests that install, pause, resume and remove hooks while other threads call the targets in tight loops,
+  with every patch shape and every protocol that suits it.
 - Builds of the C++ wrapper with the v142 and v143 toolsets.
 - A link-map check that the static library has no path to the panic handler.
   A test in `sidestep-c-tests` builds the library in release, links it into a C program with `/OPT:REF /MAP`,
@@ -443,6 +475,7 @@ Testing covers what proofs cannot:
    Executable memory allocated without `PAGE_TARGETS_INVALID` is a valid call target by default; this needs a test in a CFG-enforced process.
 2. **Function-bounds check.** Should the `.pdata` check for branches into overwritten bytes be on by default?
    It refuses more targets, but it catches a class of corruption that otherwise goes unnoticed.
+   A later step adds it, built on the function table (Q51).
 3. **Workspace details.** Rust edition (2024) and the minimum supported Rust version.
 4. **Faults a target raises itself.** Suppose the first instruction at a former gate's address raises a general-protection or privileged-instruction fault of its own,
    which the program expects to handle.
@@ -497,4 +530,9 @@ Testing covers what proofs cannot:
 | Q43 | The decoder accepts an instruction only if iced-x86 decodes it with the same length, flow control, branch target and RIP-relative address. It may reject more. Differential tests on random bytes and on system libraries check this. |
 | Q44 | The decoder covers legacy, VEX, EVEX (with maps 5 and 6), XOP and 3DNow! encodings. It leaves out MVEX and the other Knights Corner encodings, and those iced-x86 decodes only with a decoder option. |
 | Q45 | A generator crate, run by hand, writes the decoder's tables, which are checked in. A test fails when they are out of date. iced-x86's `InstructionDefs.txt` and its licence are kept next to the generator. |
+| Q48 | Without a given address, `ShortJumpToPadding` uses the gap between the end of the nearest function before the target, from the unwind table, and the target, if that gap decodes as `int3` and `nop` instructions and holds at least 5 bytes. Targets are still hooked by address; the function table recovers the function from it. |
+| Q49 | Removal restores the padding jump and a caller's pointer slot. The protocols treat them as bytes threads reach only through the patch at the target. |
+| Q50 | A shape's address is the install option `patch_shape_address`, a field in the C option structures. Shapes stay stateless. |
+| Q51 | A check that refuses targets whose function branches into the overwritten bytes comes in a later step. |
+| Q52 | A `FunctionTable` trait in the core; `ImageUnwindTables` in `sidestep-windows` implements it, and `ShortJumpToPadding` in `sidestep-x64` takes one. |
 | Open question | Reading a running thread's registers with `NtGetContextThread` gives consistent instruction starts: 20,000 reads of a thread in a three-instruction loop all landed on one of its three instructions (Windows 11 build 26300). `SpinGate` and `ExceptionGate` depend on this. |

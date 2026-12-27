@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::time::Duration;
 use sidestep::{
-    ContextFunction, Error, ErrorKind, ExceptionGate, NearPool, NtdllExports, PatchShape, Plan, PlainWrite, Rel32,
+    Absolute14, ContextFunction, Error, ErrorKind, ExceptionGate, IndirectSlot, NearPool, NtdllExports, PatchShape,
+    Plan, PlainWrite, Rel32, SHORT_JUMP_TO_PADDING,
     Result, Sidestep, SpinGate, SuspendAndRelocate, ThreadSafety, Transaction, fallible,
 };
 
@@ -147,9 +148,14 @@ unsafe fn open<'t>(transaction: *mut sidestep_transaction) -> Result<&'t mut Tra
 
 fn patch_shape(shape: sidestep_patch_shape) -> Result<Option<&'static dyn PatchShape>> {
     static REL32: Rel32 = Rel32;
+    static ABSOLUTE14: Absolute14 = Absolute14;
+    static INDIRECT_SLOT: IndirectSlot = IndirectSlot;
     match shape {
         SIDESTEP_PATCH_SHAPE_DEFAULT => Ok(None),
         SIDESTEP_PATCH_SHAPE_REL32 => Ok(Some(&REL32)),
+        SIDESTEP_PATCH_SHAPE_SHORT_JUMP_TO_PADDING => Ok(Some(&SHORT_JUMP_TO_PADDING)),
+        SIDESTEP_PATCH_SHAPE_ABSOLUTE14 => Ok(Some(&ABSOLUTE14)),
+        SIDESTEP_PATCH_SHAPE_INDIRECT_SLOT => Ok(Some(&INDIRECT_SLOT)),
         _ => Err(invalid_argument()),
     }
 }
@@ -212,6 +218,11 @@ unsafe fn install_detour(
     let installed = unsafe { transaction.install_at(detour, target as u64, function)? };
     if let Some(shape) = shape {
         installed.patch_shape(shape);
+    }
+    if !options.patch_shape_address.is_null() {
+        // SAFETY: the caller guarantees the memory stays mapped and is used only by the patch,
+        // as the field's documentation requires.
+        unsafe { installed.patch_shape_address(options.patch_shape_address as u64) };
     }
     if options.flags & SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED != 0 {
         installed.max_jumps_followed(options.max_jumps_followed as usize);
@@ -318,6 +329,10 @@ unsafe fn install_context_hook(
     let installed = unsafe { transaction.install_context_function(hook, target as u64, function, user_data)? };
     if let Some(shape) = shape {
         installed.patch_shape(shape);
+    }
+    if !options.patch_shape_address.is_null() {
+        // SAFETY: as in `install_detour`.
+        unsafe { installed.patch_shape_address(options.patch_shape_address as u64) };
     }
     if options.flags & SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED != 0 {
         installed.max_jumps_followed(options.max_jumps_followed as usize);

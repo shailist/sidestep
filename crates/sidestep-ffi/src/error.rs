@@ -36,8 +36,10 @@ pub const SIDESTEP_STATUS_HOOK_STATE: sidestep_status = 12;
 pub const SIDESTEP_STATUS_PARTIALLY_APPLIED: sidestep_status = 13;
 /// A call inside the bytes the patch overwrites, other than the last instruction, would return into the patch.
 pub const SIDESTEP_STATUS_INNER_CALL: sidestep_status = 14;
+/// A patch shape that jumps through padding found no padding it could use near the target.
+pub const SIDESTEP_STATUS_NO_PADDING: sidestep_status = 15;
 /// A failure this version of the header has no code for.
-pub const SIDESTEP_STATUS_UNKNOWN: sidestep_status = 15;
+pub const SIDESTEP_STATUS_UNKNOWN: sidestep_status = 16;
 
 /// The details of a failure.
 ///
@@ -79,6 +81,7 @@ pub(crate) fn status_of(kind: ErrorKind) -> sidestep_status {
         ErrorKind::HookState => SIDESTEP_STATUS_HOOK_STATE,
         ErrorKind::PartiallyApplied => SIDESTEP_STATUS_PARTIALLY_APPLIED,
         ErrorKind::InnerCall => SIDESTEP_STATUS_INNER_CALL,
+        ErrorKind::NoPadding => SIDESTEP_STATUS_NO_PADDING,
         _ => SIDESTEP_STATUS_UNKNOWN,
     }
 }
@@ -140,6 +143,7 @@ pub extern "C" fn sidestep_status_description(status: sidestep_status) -> *const
         SIDESTEP_STATUS_HOOK_STATE => c"hook is in the wrong state for this operation",
         SIDESTEP_STATUS_PARTIALLY_APPLIED => c"commit failed and could not restore what it wrote",
         SIDESTEP_STATUS_INNER_CALL => c"a call inside the overwritten bytes would return into the patch",
+        SIDESTEP_STATUS_NO_PADDING => c"no usable padding near the target",
         _ => c"unknown status",
     };
     description.as_ptr()
@@ -149,7 +153,7 @@ pub extern "C" fn sidestep_status_description(status: sidestep_status) -> *const
 mod tests {
     use super::*;
 
-    const KINDS: [ErrorKind; 14] = [
+    const KINDS: [ErrorKind; 15] = [
         ErrorKind::InvalidInstruction,
         ErrorKind::Unrelocatable,
         ErrorKind::TargetTooShort,
@@ -164,6 +168,7 @@ mod tests {
         ErrorKind::HookState,
         ErrorKind::PartiallyApplied,
         ErrorKind::InnerCall,
+        ErrorKind::NoPadding,
     ];
 
     #[test]

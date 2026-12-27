@@ -89,9 +89,11 @@ unsafe fn relocate_and_write(
     Ok(())
 }
 
-/// Moves a suspended thread stopped inside one of the writes' overwritten bytes to the same instruction in the trampoline.
+/// Moves a suspended thread stopped inside one of the writes' overwritten bytes to where `moves` says that code runs:
+/// the same instruction in the trampoline, or the stub a padding jump leads to.
 ///
-/// A thread exactly at a write's address needs no move: the old and new bytes both start an instruction there.
+/// A thread exactly at the address of a write it entered directly needs no move:
+/// the old and new bytes both start an instruction there.
 fn move_out_of_writes(
     system: &dyn SystemCalls,
     thread: Suspended,
@@ -104,9 +106,10 @@ fn move_out_of_writes(
         Err(_) if system.has_exited(thread.handle)? => return Ok(()),
         Err(error) => return Err(error),
     };
-    let inside = writes
-        .iter()
-        .any(|write| rip > write.address && rip < write.address.saturating_add(write.new.len() as u64));
+    let inside = writes.iter().any(|write| {
+        let at_start = rip == write.address && write.is_entered_directly();
+        rip >= write.address && rip < write.address.saturating_add(write.new.len() as u64) && !at_start
+    });
     if !inside {
         return Ok(());
     }

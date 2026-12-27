@@ -47,7 +47,7 @@ extern crate alloc;
 
 use core::ffi::c_void;
 
-pub use sidestep_core::arch::{Architecture, PatchShape};
+pub use sidestep_core::arch::{Architecture, FunctionTable, PatchShape};
 pub use sidestep_core::memory::Memory;
 pub use sidestep_core::os::SystemCalls;
 pub use sidestep_core::patch::ThreadSafety;
@@ -56,12 +56,16 @@ pub use sidestep_core::{
     CommitError, ContextFunction, ContextHook, ContextHookOptions, Detour, Error, ErrorKind, Function, Hook,
     InstallOptions, NearPool, PlainWrite, Plan, Result, Sidestep, Transaction,
 };
-pub use sidestep_x64::{Context, Rel32, X64};
+pub use sidestep_x64::{Absolute14, Context, IndirectSlot, Rel32, ShortJumpToPadding, X64};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use sidestep_windows::{
-    ExceptionGate, NtdllExports, PrivateHeap, SpinGate, SuspendAndRelocate, ThreadSelection,
+    ExceptionGate, ImageUnwindTables, NtdllExports, PrivateHeap, SpinGate, SuspendAndRelocate, ThreadSelection,
 };
+
+/// `ShortJumpToPadding` that searches for padding with the unwind tables of loaded images.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub static SHORT_JUMP_TO_PADDING: ShortJumpToPadding = ShortJumpToPadding::new(Some(&ImageUnwindTables));
 
 /// Creates an instance for the current architecture, with the given system-call and memory strategies.
 pub fn new(system: impl SystemCalls + Send + Sync + 'static, memory: impl Memory + 'static) -> Result<Sidestep> {

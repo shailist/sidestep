@@ -30,12 +30,15 @@ mod imp {
     pub mod pe;
     pub mod peb;
     pub mod protocol;
+    pub mod unwind;
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use imp::heap::PrivateHeap;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use imp::ntdll::NtdllExports;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use imp::unwind::ImageUnwindTables;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use imp::protocol::{
     exception::ExceptionGate, gate::SpinGate, suspend::SuspendAndRelocate, threads::ThreadSelection,

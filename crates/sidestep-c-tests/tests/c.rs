@@ -43,6 +43,20 @@ core::arch::global_asm!(
     "    .byte 0x0F, 0x1F, 0x44, 0x00, 0x00",
     "    movq rax, xmm1",
     "    ret",
+    // Returns rcx + rdx, with eight int3 bytes of padding before it.
+    ".p2align 4",
+    "    .space 8, 0xCC",
+    ".globl sidestep_c_padded",
+    "sidestep_c_padded:",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    ret",
+    // Returns rcx + rdx, behind 8 bytes of instructions with no relative operands.
+    ".globl sidestep_c_through_switch",
+    "sidestep_c_through_switch:",
+    "    mov [rsp + 8], rbx",
+    "    lea eax, [rcx + rdx]",
+    "    ret",
 );
 
 type Binary = unsafe extern "C" fn(i32, i32) -> i32;
@@ -55,12 +69,15 @@ unsafe extern "C" {
     static sidestep_c_context_site: u8;
     fn sidestep_c_xmm(value: u64) -> u64;
     static sidestep_c_xmm_site: u8;
+    fn sidestep_c_padded(a: i32, b: i32) -> i32;
+    fn sidestep_c_through_switch(a: i32, b: i32) -> i32;
 
     fn sidestep_c_test_detour(target: Binary) -> i32;
     fn sidestep_c_test_rejected_arguments(target: Binary) -> i32;
     fn sidestep_c_test_context_hook(target: Binary, site: *const c_void) -> i32;
     fn sidestep_c_test_vector_registers(target: Unary, site: *const c_void) -> i32;
     fn sidestep_c_test_context_accessors() -> i32;
+    fn sidestep_c_test_patch_shapes(padded: Binary, through_switch: Binary) -> i32;
 }
 
 /// The C tests share one instance, which the first test to run creates.
@@ -99,4 +116,11 @@ fn vector_registers() {
 fn context_accessors() {
     // SAFETY: the test only calls the accessors on a context of its own.
     run(|| unsafe { sidestep_c_test_context_accessors() });
+}
+
+#[test]
+fn patch_shapes() {
+    // SAFETY: the targets are this file's assembly functions, which only this test hooks,
+    // and the 5 bytes before `sidestep_c_padded` are int3 padding.
+    run(|| unsafe { sidestep_c_test_patch_shapes(sidestep_c_padded, sidestep_c_through_switch) });
 }

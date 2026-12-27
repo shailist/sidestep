@@ -27,6 +27,12 @@ int add_times_ten(int a, int b) {
     return add_detour.original()(a, b) * 10;
 }
 
+sidestep::detour<binary> padded_detour;
+
+int padded_times_ten(int a, int b) {
+    return padded_detour.original()(a, b) * 10;
+}
+
 }  // namespace
 
 extern "C" int sidestep_cpp_test_detour(binary target) {
@@ -132,5 +138,31 @@ extern "C" int sidestep_cpp_test_results(void) {
     sidestep::transaction moved = std::move(*transaction);
     auto plan = transaction->prepare();
     CHECK(!plan && plan.error().status() == SIDESTEP_STATUS_INVALID_ARGUMENT);
+    return 0;
+}
+
+// `padded` has 8 bytes of int3 before it.
+extern "C" int sidestep_cpp_test_padding(binary padded) {
+    auto padding = reinterpret_cast<unsigned char*>(padded) - 5;
+    {
+        auto transaction = hooks()->transaction();
+        CHECK(transaction);
+        auto options = sidestep::install_options()
+                           .shape(sidestep::patch_shape::short_jump_to_padding)
+                           .shape_address(padding);
+        CHECK(transaction->install(padded_detour, padded, &padded_times_ten, options));
+        auto plan = transaction->prepare();
+        CHECK(plan && plan->commit(sidestep::suspend_and_relocate{}));
+    }
+    CHECK(padding[0] == 0xE9);
+    CHECK(padded(2, 3) == 50);
+    {
+        auto transaction = hooks()->transaction();
+        CHECK(transaction && transaction->remove(padded_detour));
+        auto plan = transaction->prepare();
+        CHECK(plan && plan->commit(sidestep::suspend_and_relocate{}));
+    }
+    CHECK(padded(2, 3) == 5);
+    CHECK(padding[0] == 0xCC && padding[4] == 0xCC);
     return 0;
 }

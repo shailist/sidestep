@@ -208,6 +208,12 @@ enum class patch_shape : sidestep_patch_shape {
     architecture_default = SIDESTEP_PATCH_SHAPE_DEFAULT,
     // A 5-byte `jmp rel32` to a stub within 2 GB of the target.
     rel32 = SIDESTEP_PATCH_SHAPE_REL32,
+    // A 2-byte `jmp rel8` to a `jmp rel32` in padding before the target, or at the address given with `shape_address`.
+    short_jump_to_padding = SIDESTEP_PATCH_SHAPE_SHORT_JUMP_TO_PADDING,
+    // A 14-byte absolute jump: the stub may be anywhere.
+    absolute14 = SIDESTEP_PATCH_SHAPE_ABSOLUTE14,
+    // A 6-byte `jmp [rip+rel32]` through the hook's switch, or through a pointer slot given with `shape_address`.
+    indirect_slot = SIDESTEP_PATCH_SHAPE_INDIRECT_SLOT,
 };
 
 // Options for installing a detour, set through chained calls: `install_options().max_jumps_followed(0)`.
@@ -215,6 +221,11 @@ class install_options {
 public:
     install_options& shape(patch_shape shape) noexcept {
         raw_.patch_shape = static_cast<sidestep_patch_shape>(shape);
+        return *this;
+    }
+    // Where the shape puts its padding jump or pointer slot; see `patch_shape_address` in sidestep.h.
+    install_options& shape_address(void* address) noexcept {
+        raw_.patch_shape_address = address;
         return *this;
     }
     // Follows at most `count` jumps from the given target before hooking; 0 hooks the given address itself.
@@ -233,7 +244,7 @@ public:
     const sidestep_install_options& raw() const noexcept { return raw_; }
 
 private:
-    sidestep_install_options raw_{sizeof(sidestep_install_options), 0, 0, 0};
+    sidestep_install_options raw_{sizeof(sidestep_install_options), 0, 0, 0, nullptr};
 };
 
 // Options for installing a context hook, set as install_options are.
@@ -241,6 +252,11 @@ class context_hook_options {
 public:
     context_hook_options& shape(patch_shape shape) noexcept {
         raw_.patch_shape = static_cast<sidestep_patch_shape>(shape);
+        return *this;
+    }
+    // See install_options::shape_address.
+    context_hook_options& shape_address(void* address) noexcept {
+        raw_.patch_shape_address = address;
         return *this;
     }
     // Follows at most `count` jumps from the given target before hooking. The default is 0.
@@ -263,7 +279,7 @@ public:
     const sidestep_context_hook_options& raw() const noexcept { return raw_; }
 
 private:
-    sidestep_context_hook_options raw_{sizeof(sidestep_context_hook_options), 0, 0, 0, nullptr};
+    sidestep_context_hook_options raw_{sizeof(sidestep_context_hook_options), 0, 0, 0, nullptr, nullptr};
 };
 
 namespace detail {

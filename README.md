@@ -8,19 +8,20 @@ where memory goes, which patch is written, how other threads are handled, and wh
 Changes are planned without side effects, then applied all at once or not at all.
 
 **Status:** early development.
-Detours and context hooks install, pause, resume and remove end to end, under all four thread-safety protocols:
-`PlainWrite`, `SuspendAndRelocate`, `SpinGate` and `ExceptionGate`.
+Detours and context hooks install, pause, resume and remove end to end.
+They have four patch shapes to choose from: `Rel32`, `ShortJumpToPadding`, `Absolute14` and `IndirectSlot`.
+Commits run under one of four thread-safety protocols: `PlainWrite`, `SuspendAndRelocate`, `SpinGate` and `ExceptionGate`.
 C and C++ programs can do all of this through the C interface and the C++ wrapper.
-Not written yet: the other patch shapes, and custom strategies from C and C++.
+Not written yet: custom strategies from C and C++.
 sidestep never panics: a test checks that its static library has no code that can reach the panic handler.
 The design is in [docs/design.md](docs/design.md).
 
 | Crate | Contents | State |
 |---|---|---|
 | `sidestep-core` | Transactions, plans, the hook handles, strategy traits, `NearPool`, `PlainWrite`, errors | Detours and context hooks done |
-| `sidestep-x64` | Decoding, relocation, stubs, context-hook entry code and patch shapes for x64 | Decoder, `Rel32` and context hooks done |
+| `sidestep-x64` | Decoding, relocation, stubs, context-hook entry code and patch shapes for x64 | Decoder, the four patch shapes and context hooks done |
 | `sidestep-x64-generator` | Generates the decoder's tables from iced-x86's instruction definitions | Done |
-| `sidestep-windows` | System calls and the thread-safety protocols that need the OS | `NtdllExports` and the three coordinated protocols done |
+| `sidestep-windows` | System calls, the thread-safety protocols that need the OS, and the unwind-table function table | `NtdllExports`, the three coordinated protocols and `ImageUnwindTables` done |
 | `sidestep` | The public Rust crate | Wiring and end-to-end tests done |
 | `sidestep-ffi` | The C interface, from which cbindgen generates `include/sidestep.h` | Done, with the built-in strategies |
 | `sidestep-c` | The static library for C and C++, with a private-heap allocator and a panic handler | Done |

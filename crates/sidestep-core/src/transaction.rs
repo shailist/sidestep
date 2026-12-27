@@ -1,12 +1,12 @@
 //! The shared instance, transactions, plans and commits.
 
-use crate::arch::{Architecture, ContextEntryRequest, JumpTarget, PatchBytes, PatchShape};
+use crate::arch::{Architecture, ContextEntryRequest, HookCode, JumpTarget, PatchBytes, PatchShape, ShapeRequest};
 use crate::context::{ContextFunction, ContextHook};
-use crate::detour::{Detour, HookRecord, HookSlot};
+use crate::detour::{Detour, ExtraRecord, HookRecord, HookSlot};
 use crate::fallible;
 use crate::function::Function;
 use crate::memory::{Memory, MemoryRequest};
-use crate::os::{RegionState, SystemCalls};
+use crate::os::{SystemCalls, read_memory};
 use crate::patch::{PatchWrite, ThreadMove, ThreadSafety};
 use crate::{AddressRange, Displacement, Error, ErrorKind, Result};
 use alloc::boxed::Box;
@@ -90,6 +90,7 @@ enum InstallKind {
 /// Options for one install, set through the builder that [`Transaction::install`] returns.
 pub struct InstallOptions {
     patch_shape: Option<&'static dyn PatchShape>,
+    patch_shape_address: Option<u64>,
     max_jumps_followed: usize,
     allow_inner_calls: bool,
     /// Where the commit also stores the trampoline's address, or 0.
@@ -100,6 +101,7 @@ impl InstallOptions {
     fn new(max_jumps_followed: usize) -> Self {
         InstallOptions {
             patch_shape: None,
+            patch_shape_address: None,
             max_jumps_followed,
             allow_inner_calls: false,
             original_location: 0,
@@ -109,6 +111,21 @@ impl InstallOptions {
     /// Uses `shape` for this hook's patch instead of the architecture's default.
     pub fn patch_shape(&mut self, shape: &'static dyn PatchShape) -> &mut Self {
         self.patch_shape = Some(shape);
+        self
+    }
+
+    /// Gives the patch shape an address to use, such as where `ShortJumpToPadding` puts its padding jump
+    /// or where `IndirectSlot` puts its pointer slot.
+    ///
+    /// Planning fails with [`ErrorKind::InvalidArgument`] if the shape takes no address.
+    ///
+    /// # Safety
+    ///
+    /// The memory at `address` must stay mapped while the hook is installed,
+    /// and only the patch may use it meanwhile: no code may run it, and no other code may read or write it.
+    /// For a padding jump, `address` must hold bytes that no code runs, such as the `int3` padding between functions.
+    pub unsafe fn patch_shape_address(&mut self, address: u64) -> &mut Self {
+        self.patch_shape_address = Some(address);
         self
     }
 
@@ -160,6 +177,17 @@ impl ContextHookOptions {
     /// Uses `shape` for this hook's patch instead of the architecture's default.
     pub fn patch_shape(&mut self, shape: &'static dyn PatchShape) -> &mut Self {
         self.common.patch_shape(shape);
+        self
+    }
+
+    /// Gives the patch shape an address to use; see [`InstallOptions::patch_shape_address`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`InstallOptions::patch_shape_address`].
+    pub unsafe fn patch_shape_address(&mut self, address: u64) -> &mut Self {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.common.patch_shape_address(address) };
         self
     }
 
@@ -300,12 +328,11 @@ impl<'s> Transaction<'s> {
         let mut writes = fallible::vec_with_capacity(self.operations.len())?;
         let mut moves = Vec::new();
         for operation in self.operations {
-            let (step, write) = match operation {
-                Operation::Install(install) => plan_install(sidestep, install, &mut moves)?,
-                Operation::Remove(slot) => plan_remove(slot)?,
+            let step = match operation {
+                Operation::Install(install) => plan_install(sidestep, install, &mut writes, &mut moves)?,
+                Operation::Remove(slot) => plan_remove(slot, &mut writes, &mut moves)?,
             };
             fallible::push(&mut planned, step)?;
-            fallible::push(&mut writes, write)?;
         }
         reject_overlapping_writes(&writes)?;
         Ok(Plan {
@@ -491,32 +518,8 @@ fn reject_overlapping_writes(writes: &[PatchWrite]) -> Result<()> {
 /// How many bytes of a target are read for planning.
 const CODE_READ_LEN: usize = 64;
 
-/// Reads up to `len` bytes at `address`, stopping at the first byte that is not committed and readable.
-fn read_code(system: &dyn SystemCalls, address: u64, len: usize) -> Result<Vec<u8>> {
-    let mut code = fallible::vec_with_capacity(len)?;
-    let mut next = address;
-    while code.len() < len {
-        let region = system.query(next)?;
-        if region.state != RegionState::Committed || !region.protection.is_readable() || region.range.end <= next {
-            break;
-        }
-        let wanted = len.saturating_sub(code.len()) as u64;
-        let available = region.range.end.saturating_sub(next).min(wanted);
-        for offset in 0..available {
-            // SAFETY: the byte is in a committed, readable region; `next + offset` is below the region's end.
-            let byte = unsafe { core::ptr::read_volatile(next.wrapping_add(offset) as *const u8) };
-            fallible::push(&mut code, byte)?;
-        }
-        next = next.saturating_add(available);
-    }
-    if code.is_empty() {
-        return Err(Error::new(ErrorKind::InvalidArgument).at(address));
-    }
-    Ok(code)
-}
-
 fn read_u64(system: &dyn SystemCalls, address: u64) -> Result<u64> {
-    let bytes = read_code(system, address, 8)?;
+    let bytes = read_memory(system, address, 8)?;
     let bytes: [u8; 8] = bytes
         .try_into()
         .map_err(|_| Error::new(ErrorKind::InvalidArgument).at(address))?;
@@ -527,7 +530,7 @@ fn read_u64(system: &dyn SystemCalls, address: u64) -> Result<u64> {
 fn resolve_target(sidestep: &Sidestep, target: u64, max_jumps: usize) -> Result<u64> {
     let mut address = target;
     for _ in 0..max_jumps {
-        let code = read_code(sidestep.system(), address, sidestep.architecture.max_instruction_len())?;
+        let code = read_memory(sidestep.system(), address, sidestep.architecture.max_instruction_len())?;
         address = match sidestep.architecture.follow_jump(&code, address) {
             None => return Ok(address),
             Some(JumpTarget::Direct(next)) => next,
@@ -548,7 +551,13 @@ fn restrict_to_references(window: AddressRange, references: &[u64]) -> Option<Ad
     })
 }
 
-fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMove>) -> Result<(Step, PatchWrite)> {
+/// Plans one install, appending its writes and thread moves.
+fn plan_install(
+    sidestep: &Sidestep,
+    install: Install,
+    writes: &mut Vec<PatchWrite>,
+    moves: &mut Vec<ThreadMove>,
+) -> Result<Step> {
     let Install { slot, target, kind } = install;
     let (options, detour_function, context) = match kind {
         InstallKind::Detour { function, options } => (options, function, None),
@@ -577,15 +586,20 @@ fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMov
     let shape: &dyn PatchShape = options.patch_shape.unwrap_or(architecture.default_patch_shape());
 
     let target = resolve_target(sidestep, target, options.max_jumps_followed)?;
-    let code = read_code(system, target, CODE_READ_LEN)?;
-    let analysis = architecture.analyze(&code, target, shape.patch_len())?;
+    let shape_plan = shape.plan(&ShapeRequest {
+        target,
+        address: options.patch_shape_address,
+        system,
+    })?;
+    let code = read_memory(system, target, CODE_READ_LEN)?;
+    let analysis = architecture.analyze(&code, target, shape_plan.patch_len)?;
     if let Some(&call) = analysis.inner_calls.first()
         && !options.allow_inner_calls
     {
         return Err(Error::new(ErrorKind::InnerCall).at(call));
     }
 
-    let window = restrict_to_references(shape.destination_window(target), &analysis.references)
+    let window = restrict_to_references(shape_plan.memory_window, &analysis.references)
         .ok_or(Error::new(ErrorKind::OutOfRange).at(target).in_strategy(shape.name()))?;
     let (mut entry_request, keep_alive) = context.unzip();
     if let Some(request) = &mut entry_request {
@@ -651,7 +665,26 @@ fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMov
     let overwritten = code.get(..analysis.len).ok_or(Error::new(ErrorKind::TargetTooShort).at(target))?;
     let original_bytes = PatchBytes::from_slice(overwritten)?;
     let mut patch_bytes = PatchBytes::new();
-    shape.encode(target, stub, &mut patch_bytes)?;
+    let mut extra_bytes = PatchBytes::new();
+    shape.encode(target, &shape_plan, HookCode { stub, switch }, &mut patch_bytes, &mut extra_bytes)?;
+    let shape_error = || Error::new(ErrorKind::InvalidArgument).at(target).in_strategy(shape.name());
+    if patch_bytes.len() != shape_plan.patch_len {
+        return Err(shape_error());
+    }
+    let extra = match shape_plan.extra {
+        None => None,
+        Some(area) => {
+            let original = read_memory(system, area.address, area.len)?;
+            if original.len() != area.len || extra_bytes.len() != area.len {
+                return Err(shape_error());
+            }
+            Some(ExtraRecord {
+                address: area.address,
+                original: PatchBytes::from_slice(&original)?,
+                written: extra_bytes,
+            })
+        }
+    };
     // Fill the rest of the last overwritten instruction with int3, so that nothing runs a fragment of it.
     while patch_bytes.len() < analysis.len {
         patch_bytes.extend(&[0xCC])?;
@@ -668,14 +701,17 @@ fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMov
     let patch_first_instruction_len = architecture
         .analyze(patch_bytes.as_slice(), target, 1)?
         .first_instruction_len;
-    let record = fallible::boxed(HookRecord {
-        target,
-        trampoline,
-        original_bytes,
-        patch_bytes,
-        patch_first_instruction_len,
-        keep_alive: keep_alive.flatten(),
-    })?;
+    // The extra area goes first, so that it is in place before the patch at the target can lead there.
+    if let Some(extra) = &extra {
+        let write = PatchWrite {
+            address: extra.address,
+            expected: extra.original,
+            new: extra.written,
+            first_instruction_len: 0,
+            equivalent_code: stub,
+        };
+        fallible::push(writes, write)?;
+    }
     let write = PatchWrite {
         address: target,
         expected: original_bytes,
@@ -683,20 +719,29 @@ fn plan_install(sidestep: &Sidestep, install: Install, moves: &mut Vec<ThreadMov
         first_instruction_len: analysis.first_instruction_len,
         equivalent_code: trampoline,
     };
-    Ok((
-        Step::Install {
-            slot,
-            trampoline,
-            detour,
-            switch,
-            record,
-            original_location: options.original_location,
-        },
-        write,
-    ))
+    fallible::push(writes, write)?;
+    let record = fallible::boxed(HookRecord {
+        target,
+        stub,
+        trampoline,
+        original_bytes,
+        patch_bytes,
+        patch_first_instruction_len,
+        extra,
+        keep_alive: keep_alive.flatten(),
+    })?;
+    Ok(Step::Install {
+        slot,
+        trampoline,
+        detour,
+        switch,
+        record,
+        original_location: options.original_location,
+    })
 }
 
-fn plan_remove(slot: &'static HookSlot) -> Result<(Step, PatchWrite)> {
+/// Plans one removal, appending its writes and thread moves.
+fn plan_remove(slot: &'static HookSlot, writes: &mut Vec<PatchWrite>, moves: &mut Vec<ThreadMove>) -> Result<Step> {
     if slot.state.load(Ordering::Acquire) != HookSlot::INSTALLED {
         return Err(Error::new(ErrorKind::HookState));
     }
@@ -710,5 +755,23 @@ fn plan_remove(slot: &'static HookSlot) -> Result<(Step, PatchWrite)> {
         first_instruction_len: record.patch_first_instruction_len,
         equivalent_code: record.trampoline,
     };
-    Ok((Step::Remove { slot }, write))
+    fallible::push(writes, write)?;
+    if let Some(extra) = &record.extra {
+        let write = PatchWrite {
+            address: extra.address,
+            expected: extra.written,
+            new: extra.original,
+            first_instruction_len: 0,
+            equivalent_code: record.stub,
+        };
+        fallible::push(writes, write)?;
+        // A thread stopped on a padding jump goes on to the stub, where the jump would have taken it.
+        // For a pointer slot, which holds data, no thread is ever there.
+        let thread_move = ThreadMove {
+            from: extra.address,
+            to: record.stub,
+        };
+        fallible::push(moves, thread_move)?;
+    }
+    Ok(Step::Remove { slot })
 }

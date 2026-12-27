@@ -37,6 +37,8 @@ pub enum ErrorKind {
     PartiallyApplied,
     /// A call inside the bytes the patch overwrites, other than the last instruction, would return into the middle of the patch.
     InnerCall,
+    /// A patch shape that jumps through padding found no padding it could use near the target.
+    NoPadding,
 }
 
 impl ErrorKind {
@@ -57,6 +59,7 @@ impl ErrorKind {
             ErrorKind::HookState => "hook is in the wrong state for this operation",
             ErrorKind::PartiallyApplied => "commit failed and could not restore what it wrote",
             ErrorKind::InnerCall => "a call inside the overwritten bytes would return into the patch",
+            ErrorKind::NoPadding => "no usable padding near the target",
         }
     }
 }

@@ -112,7 +112,7 @@ impl GateEvents for GateTable {
             return Err(Error::new(ErrorKind::Unsupported));
         }
         ensure_handler(system)?;
-        for write in writes {
+        for write in writes.iter().filter(|write| write.is_entered_directly()) {
             let gate = take_gate();
             gate.address.store(write.address, Ordering::Relaxed);
             gate.redirect.store(write.equivalent_code, Ordering::Relaxed);

@@ -8,8 +8,8 @@
 
 use core::hint::black_box;
 use sidestep::{
-    ContextHook, ContextHooks, Detour, ErrorKind, ExceptionGate, NearPool, NtdllExports, Sidestep, SpinGate,
-    SuspendAndRelocate, ThreadSafety, Transaction,
+    Absolute14, ContextHook, ContextHooks, Detour, ErrorKind, ExceptionGate, IndirectSlot, InstallOptions, NearPool,
+    NtdllExports, SHORT_JUMP_TO_PADDING, Sidestep, SpinGate, SuspendAndRelocate, ThreadSafety, Transaction,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -80,6 +80,54 @@ core::arch::global_asm!(
     ".globl sidestep_return",
     "sidestep_return:",
     "    ret",
+    // Targets for ShortJumpToPadding: eight int3 bytes before each, and the spin target's shape,
+    // so a 2-byte first instruction that the short jump replaces whole.
+    ".balign 16",
+    "    .space 8, 0xCC",
+    ".globl sidestep_stress_padding_suspend",
+    "sidestep_stress_padding_suspend:",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    nop",
+    "    nop",
+    "    ret",
+    ".balign 16",
+    "    .space 8, 0xCC",
+    ".globl sidestep_stress_padding_spin",
+    "sidestep_stress_padding_spin:",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    nop",
+    "    nop",
+    "    ret",
+    // A 1-byte first instruction, so the short jump overwrites two instructions.
+    ".balign 16",
+    "    .space 8, 0xCC",
+    ".globl sidestep_stress_padding_exception",
+    "sidestep_stress_padding_exception:",
+    "    push rbx",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    pop rbx",
+    "    ret",
+    // Six instructions in the first 14 bytes, for Absolute14.
+    ".globl sidestep_stress_absolute",
+    "sidestep_stress_absolute:",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    nop",
+    "    nop",
+    "    mov r8, r9",
+    "    mov r10, r11",
+    "    mov r9, r8",
+    "    ret",
+    ".globl sidestep_stress_indirect",
+    "sidestep_stress_indirect:",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    nop",
+    "    nop",
+    "    ret",
 );
 
 type Binary = unsafe extern "C" fn(i32, i32) -> i32;
@@ -94,6 +142,11 @@ unsafe extern "C" {
     fn sidestep_one_byte_first(a: i32, b: i32) -> i32;
     fn sidestep_stress_context_exception(a: i32, b: i32) -> i32;
     fn sidestep_stress_context_suspend(a: i32, b: i32) -> i32;
+    fn sidestep_stress_padding_suspend(a: i32, b: i32) -> i32;
+    fn sidestep_stress_padding_spin(a: i32, b: i32) -> i32;
+    fn sidestep_stress_padding_exception(a: i32, b: i32) -> i32;
+    fn sidestep_stress_absolute(a: i32, b: i32) -> i32;
+    fn sidestep_stress_indirect(a: i32, b: i32) -> i32;
 }
 
 fn hooks() -> &'static Sidestep {
@@ -111,9 +164,20 @@ struct Outcome {
 }
 
 fn stress(target: Binary, detour: &'static Detour<Binary>, function: Binary, protocol: &dyn ThreadSafety) -> Outcome {
+    stress_shaped(target, detour, function, protocol, |_| {})
+}
+
+/// Like `stress`, with the install's options set by `configure`, such as its patch shape.
+fn stress_shaped(
+    target: Binary,
+    detour: &'static Detour<Binary>,
+    function: Binary,
+    protocol: &dyn ThreadSafety,
+    configure: impl Fn(&mut InstallOptions),
+) -> Outcome {
     let install = |transaction: &mut Transaction| {
         // SAFETY: the targets are this file's assembly functions, and the detours match their signature.
-        unsafe { transaction.install(detour, target, function) }.unwrap();
+        configure(unsafe { transaction.install(detour, target, function) }.unwrap());
     };
     let pause_and_resume = || {
         detour.pause().unwrap();
@@ -359,4 +423,68 @@ fn exception_gate_on_a_two_byte_first_instruction_under_load() {
         &ExceptionGate::new(),
     );
     assert!(outcome.original > 0 && outcome.detoured > 0);
+}
+
+/// Uses `ShortJumpToPadding` with the int3 bytes just before `target`.
+fn padding_before(target: Binary) -> impl Fn(&mut InstallOptions) {
+    move |options: &mut InstallOptions| {
+        options.patch_shape(&SHORT_JUMP_TO_PADDING);
+        // SAFETY: the targets with padding have eight int3 bytes before them, which no code runs.
+        unsafe { options.patch_shape_address(target as usize as u64 - 5) };
+    }
+}
+
+fn assert_both_ran(outcome: Outcome) {
+    assert!(
+        outcome.original > 0 && outcome.detoured > 0,
+        "both the original and the detour ran"
+    );
+}
+
+detour_times_ten!(PADDING_SUSPEND, padding_suspend_detour);
+detour_times_ten!(PADDING_SPIN, padding_spin_detour);
+detour_times_ten!(PADDING_EXCEPTION, padding_exception_detour);
+detour_times_ten!(ABSOLUTE, absolute_detour);
+detour_times_ten!(INDIRECT, indirect_detour);
+
+// Removal restores the padding while callers may be on the padding jump:
+// the protocols must move them off it or wait for them to leave.
+
+#[test]
+fn short_jump_to_padding_under_suspend_and_relocate() {
+    let target = sidestep_stress_padding_suspend as Binary;
+    let protocol = SuspendAndRelocate::all_threads();
+    assert_both_ran(stress_shaped(target, &PADDING_SUSPEND, padding_suspend_detour, &protocol, padding_before(target)));
+}
+
+#[test]
+fn short_jump_to_padding_under_spin_gate() {
+    let target = sidestep_stress_padding_spin as Binary;
+    let protocol = SpinGate::new();
+    assert_both_ran(stress_shaped(target, &PADDING_SPIN, padding_spin_detour, &protocol, padding_before(target)));
+}
+
+#[test]
+fn short_jump_to_padding_under_exception_gate() {
+    let target = sidestep_stress_padding_exception as Binary;
+    let protocol = ExceptionGate::new();
+    let detour = padding_exception_detour;
+    assert_both_ran(stress_shaped(target, &PADDING_EXCEPTION, detour, &protocol, padding_before(target)));
+}
+
+#[test]
+fn absolute14_under_spin_gate() {
+    let target = sidestep_stress_absolute as Binary;
+    assert_both_ran(stress_shaped(target, &ABSOLUTE, absolute_detour, &SpinGate::new(), |options| {
+        options.patch_shape(&Absolute14);
+    }));
+}
+
+#[test]
+fn indirect_slot_under_suspend_and_relocate() {
+    let target = sidestep_stress_indirect as Binary;
+    let protocol = SuspendAndRelocate::all_threads();
+    assert_both_ran(stress_shaped(target, &INDIRECT, indirect_detour, &protocol, |options| {
+        options.patch_shape(&IndirectSlot);
+    }));
 }

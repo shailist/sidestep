@@ -1,10 +1,13 @@
-//! What the core needs from an instruction-set architecture, and the patch-shape strategy.
+//! What the core needs from an instruction-set architecture, the patch-shape strategy, and function tables.
 //!
 //! The core plans hooks in terms of addresses and byte strings.
 //! An [`Architecture`] decodes and rewrites machine code for it,
 //! and a [`PatchShape`] chooses the bytes written at a target.
 //! Both are architecture-specific, so their implementations live in crates such as `sidestep-x64`.
+//! A [`FunctionTable`] tells where functions are, from data such as an executable's unwind table,
+//! so its implementations live in OS crates such as `sidestep-windows`.
 
+use crate::os::SystemCalls;
 use crate::{AddressRange, Error, ErrorKind, Result};
 use alloc::vec::Vec;
 
@@ -185,18 +188,90 @@ pub trait Architecture: Send + Sync {
     fn encode_context_entry(&self, request: &ContextEntryRequest, address: u64) -> Result<ContextEntryCode>;
 }
 
+/// What a patch shape plans for: one target.
+#[derive(Clone, Copy)]
+pub struct ShapeRequest<'a> {
+    /// The address the patch is written at.
+    pub target: u64,
+    /// The address the caller gave for this hook with `patch_shape_address`, if any,
+    /// such as where to put a shape's padding jump or pointer slot.
+    pub address: Option<u64>,
+    /// The system-call strategy, for reading the memory around the target.
+    pub system: &'a dyn SystemCalls,
+}
+
+/// A second piece of memory a patch uses besides the target, such as padding for a jump or a pointer slot.
+///
+/// The commit writes it before the target's patch can lead there, and checks its bytes as it checks the target's.
+/// Removal restores it. No thread may reach it except through the patch at the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtraArea {
+    /// Where the area starts.
+    pub address: u64,
+    /// Its length in bytes, at most [`PatchBytes::CAPACITY`].
+    pub len: usize,
+}
+
+/// A patch shape's plan for one target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapePlan {
+    /// The number of bytes the patch writes at the target.
+    pub patch_len: usize,
+    /// The hook's memory, its stub, trampoline and switch, must lie inside this range.
+    pub memory_window: AddressRange,
+    /// The second piece of memory the patch uses, if any.
+    pub extra: Option<ExtraArea>,
+}
+
+/// The addresses a patch can lead to, once the hook's memory is allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookCode {
+    /// The stub, which jumps to the address in the switch.
+    pub stub: u64,
+    /// The switch: 8 bytes holding the detour's address, or the trampoline's while the hook is paused.
+    pub switch: u64,
+}
+
 /// The patch-shape strategy: which jump is written at a target.
 pub trait PatchShape: Send + Sync {
     /// The name of the shape, for error messages.
     fn name(&self) -> &'static str;
 
-    /// The number of bytes the patch writes at the target.
-    fn patch_len(&self) -> usize;
+    /// Plans the patch at `request.target`.
+    ///
+    /// A shape that takes no address fails with [`ErrorKind::InvalidArgument`] when `request.address` is set.
+    fn plan(&self, request: &ShapeRequest<'_>) -> Result<ShapePlan>;
 
-    /// The addresses the patch at `target` can jump to.
-    /// The stub is placed inside this range.
-    fn destination_window(&self, target: u64) -> AddressRange;
+    /// Encodes the patch that `plan` describes into `patch`, and the new bytes of its extra area, if any, into `extra`.
+    /// The patch leads to `hook`'s stub or switch.
+    fn encode(
+        &self,
+        target: u64,
+        plan: &ShapePlan,
+        hook: HookCode,
+        patch: &mut PatchBytes,
+        extra: &mut PatchBytes,
+    ) -> Result<()>;
+}
 
-    /// Encodes, into `out`, a patch at `target` that jumps to `destination`.
-    fn encode(&self, target: u64, destination: u64, out: &mut PatchBytes) -> Result<()>;
+/// The functions around an address, as a [`FunctionTable`] describes them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FunctionsAround {
+    /// The function that contains the address, if the table describes one.
+    pub containing: Option<AddressRange>,
+    /// The end of the nearest function that ends at or before the address, if the table describes one.
+    /// It is where that function's last instruction ends.
+    pub previous_end: Option<u64>,
+}
+
+/// Where functions are, from data that describes the code, such as an executable's unwind table.
+///
+/// The table may describe only some functions: functions without unwind data, for example, are missing from it.
+pub trait FunctionTable: Send + Sync {
+    /// The name of the table, for error messages.
+    fn name(&self) -> &'static str;
+
+    /// Describes the functions around `address`.
+    /// Returns empty results, not an error, for code the table does not describe.
+    fn around(&self, system: &dyn SystemCalls, address: u64) -> Result<FunctionsAround>;
 }

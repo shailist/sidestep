@@ -83,14 +83,24 @@ impl<F: Function> Default for Detour<F> {
 /// What removing an installed hook needs to know.
 pub(crate) struct HookRecord {
     pub target: u64,
+    pub stub: u64,
     pub trampoline: u64,
     pub original_bytes: PatchBytes,
     pub patch_bytes: PatchBytes,
     pub patch_first_instruction_len: usize,
+    /// The patch shape's extra area, such as a padding jump, which removal restores.
+    pub extra: Option<ExtraRecord>,
     /// Whatever the hook's code points at, such as a context hook's closure.
     /// Records are never freed, so it outlives every thread that may still run that code.
     #[allow(dead_code, reason = "owned only to keep it alive")]
     pub keep_alive: Option<alloc::boxed::Box<dyn Send + Sync>>,
+}
+
+/// The bytes a hook wrote to its patch shape's extra area.
+pub(crate) struct ExtraRecord {
+    pub address: u64,
+    pub original: PatchBytes,
+    pub written: PatchBytes,
 }
 
 /// The untyped state of a hook, shared with transactions.

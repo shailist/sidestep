@@ -29,6 +29,14 @@ core::arch::global_asm!(
     "    add rax, rdx",
     "    add rax, 0x10",
     "    ret",
+    // Returns rcx + rdx, with eight int3 bytes of padding before it.
+    ".p2align 4",
+    "    .space 8, 0xCC",
+    ".globl sidestep_cpp_padded",
+    "sidestep_cpp_padded:",
+    "    mov eax, ecx",
+    "    add eax, edx",
+    "    ret",
 );
 
 type Binary = unsafe extern "C" fn(i32, i32) -> i32;
@@ -37,10 +45,12 @@ unsafe extern "C" {
     fn sidestep_cpp_add(a: i32, b: i32) -> i32;
     fn sidestep_cpp_context(a: i32, b: i32) -> i32;
     static sidestep_cpp_context_site: u8;
+    fn sidestep_cpp_padded(a: i32, b: i32) -> i32;
 
     fn sidestep_cpp_test_detour(target: Binary) -> i32;
     fn sidestep_cpp_test_lambda(target: Binary, site: *const c_void) -> i32;
     fn sidestep_cpp_test_results() -> i32;
+    fn sidestep_cpp_test_padding(padded: Binary) -> i32;
 }
 
 /// The C++ tests share one instance, which the first test to run creates.
@@ -67,4 +77,11 @@ fn lambda_context_hook() {
 fn results() {
     // SAFETY: the test hooks nothing.
     run(|| unsafe { sidestep_cpp_test_results() });
+}
+
+#[test]
+fn padding_shape() {
+    // SAFETY: the target is this file's assembly function, which only this test hooks,
+    // and the 5 bytes before it are int3 padding.
+    run(|| unsafe { sidestep_cpp_test_padding(sidestep_cpp_padded) });
 }

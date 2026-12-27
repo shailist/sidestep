@@ -212,3 +212,62 @@ int sidestep_c_test_context_accessors(void) {
     CHECK(sizeof(sidestep_detour) == 64 && sizeof(sidestep_context_hook) == 64);
     return 0;
 }
+
+static sidestep_detour padded_detour;
+static binary_function padded_original;
+static int padded_times_ten(int a, int b) {
+    return padded_original(a, b) * 10;
+}
+
+static sidestep_detour switch_detour;
+static binary_function switch_original;
+static int switch_times_ten(int a, int b) {
+    return switch_original(a, b) * 10;
+}
+
+// `padded` has 8 bytes of int3 before it; `through_switch` starts with at least 6 bytes of plain instructions.
+int sidestep_c_test_patch_shapes(binary_function padded, binary_function through_switch) {
+    sidestep_transaction *transaction;
+    sidestep_plan *plan;
+    unsigned char *padding = (unsigned char *)padded - 5;
+
+    sidestep_install_options short_jump = {
+        .size = sizeof short_jump,
+        .patch_shape = SIDESTEP_PATCH_SHAPE_SHORT_JUMP_TO_PADDING,
+        .patch_shape_address = padding,
+    };
+    sidestep_install_options indirect = {.size = sizeof indirect, .patch_shape = SIDESTEP_PATCH_SHAPE_INDIRECT_SLOT};
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_detour(transaction, &padded_detour, (void *)padded, (void *)padded_times_ten,
+                                  (void **)&padded_original, &short_jump, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_detour(transaction, &switch_detour, (void *)through_switch, (void *)switch_times_ten,
+                                  (void **)&switch_original, &indirect, NULL) == SIDESTEP_OK);
+    CHECK(commit_with(transaction, NULL) == SIDESTEP_OK);
+    CHECK(padding[0] == 0xE9);
+    CHECK(padded(2, 3) == 50 && through_switch(2, 3) == 50);
+
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_remove_detour(transaction, &padded_detour, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_remove_detour(transaction, &switch_detour, NULL) == SIDESTEP_OK);
+    CHECK(commit_with(transaction, NULL) == SIDESTEP_OK);
+    CHECK(padded(2, 3) == 5 && through_switch(2, 3) == 5);
+    for (int index = 0; index < 5; index++)
+        CHECK(padding[index] == 0xCC);
+
+    // A shape that takes no address refuses one when the transaction is prepared,
+    // and an unknown shape is refused at once.
+    sidestep_install_options rel32_with_address = {
+        .size = sizeof rel32_with_address,
+        .patch_shape = SIDESTEP_PATCH_SHAPE_REL32,
+        .patch_shape_address = padding,
+    };
+    sidestep_install_options unknown_shape = {.size = sizeof unknown_shape, .patch_shape = 99};
+    CHECK(sidestep_transaction_create(instance(), &transaction, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_install_detour(transaction, &padded_detour, (void *)padded, (void *)padded_times_ten, NULL,
+                                  &unknown_shape, NULL) == SIDESTEP_STATUS_INVALID_ARGUMENT);
+    CHECK(sidestep_install_detour(transaction, &padded_detour, (void *)padded, (void *)padded_times_ten, NULL,
+                                  &rel32_with_address, NULL) == SIDESTEP_OK);
+    CHECK(sidestep_prepare(&transaction, &plan, NULL) == SIDESTEP_STATUS_INVALID_ARGUMENT);
+    CHECK(strcmp(sidestep_status_description(SIDESTEP_STATUS_NO_PADDING), "no usable padding near the target") == 0);
+    return 0;
+}

@@ -15,12 +15,25 @@ pub struct sidestep_instance_options {
     pub size: u32,
 }
 
-/// A built-in patch shape: `SIDESTEP_PATCH_SHAPE_DEFAULT` or `SIDESTEP_PATCH_SHAPE_REL32`.
+/// A built-in patch shape: one of the `SIDESTEP_PATCH_SHAPE_` values.
 pub type sidestep_patch_shape = u32;
 /// The architecture's default shape.
 pub const SIDESTEP_PATCH_SHAPE_DEFAULT: sidestep_patch_shape = 0;
 /// A 5-byte `jmp rel32` to a stub within 2 GB of the target.
 pub const SIDESTEP_PATCH_SHAPE_REL32: sidestep_patch_shape = 1;
+/// A 2-byte `jmp rel8` to a 5-byte `jmp rel32` in padding near the target,
+/// for targets whose first instruction is short.
+/// The padding is at `patch_shape_address` if it is set.
+/// Otherwise it is the last 5 bytes of the gap between the target and the end of the nearest function before it,
+/// found in the image's unwind table; the gap must hold only `int3` and `nop` instructions.
+/// Removal restores the padding.
+pub const SIDESTEP_PATCH_SHAPE_SHORT_JUMP_TO_PADDING: sidestep_patch_shape = 2;
+/// A 14-byte `jmp [rip+0]` followed by the stub's address: the stub may be anywhere, but the patch is the longest.
+pub const SIDESTEP_PATCH_SHAPE_ABSOLUTE14: sidestep_patch_shape = 3;
+/// A 6-byte `jmp [rip+rel32]` through an 8-byte pointer slot within 2 GB of the target.
+/// The slot is at `patch_shape_address` if it is set; the commit stores the stub's address there,
+/// and removal restores it. Otherwise the slot is the hook's own switch.
+pub const SIDESTEP_PATCH_SHAPE_INDIRECT_SLOT: sidestep_patch_shape = 4;
 
 /// Accept a target whose overwritten bytes contain a call that is not their last instruction.
 /// Use it only when no thread can be inside the callee during the commit.
@@ -44,6 +57,11 @@ pub struct sidestep_install_options {
     /// How many jumps to follow from the given target before hooking; 0 hooks the given address itself.
     /// Counts only with `SIDESTEP_INSTALL_MAX_JUMPS_FOLLOWED`; the default is 16.
     pub max_jumps_followed: u32,
+    /// An address for the patch shape: where `SIDESTEP_PATCH_SHAPE_SHORT_JUMP_TO_PADDING` puts its padding jump,
+    /// or where `SIDESTEP_PATCH_SHAPE_INDIRECT_SLOT` puts its pointer slot. Null for none.
+    /// Other shapes refuse an address.
+    /// The memory must stay mapped while the hook is installed, and only the patch may use it meanwhile.
+    pub patch_shape_address: *mut c_void,
 }
 
 /// Options for `sidestep_install_context_hook`.
@@ -65,6 +83,8 @@ pub struct sidestep_context_hook_options {
     /// including when the install call itself fails; never called once the hook is committed.
     /// May be null.
     pub destroy_user_data: Option<unsafe extern "C" fn(user_data: *mut c_void)>,
+    /// An address for the patch shape, as in `sidestep_install_options`.
+    pub patch_shape_address: *mut c_void,
 }
 
 /// A thread-safety protocol: one of the `SIDESTEP_PROTOCOL_` values.
@@ -180,11 +200,13 @@ mod tests {
             flags: SIDESTEP_INSTALL_ALLOW_INNER_CALLS,
             patch_shape: 99,
             max_jumps_followed: 99,
+            patch_shape_address: core::ptr::dangling_mut(),
         };
         // SAFETY: the structure is readable for its full size.
         let options = unsafe { read(&given) }.unwrap();
         assert_eq!(options.flags, SIDESTEP_INSTALL_ALLOW_INNER_CALLS);
         assert_eq!((options.patch_shape, options.max_jumps_followed), (0, 0));
+        assert!(options.patch_shape_address.is_null());
     }
 
     #[test]

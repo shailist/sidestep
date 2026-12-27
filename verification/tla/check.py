@@ -10,8 +10,13 @@ import sys
 import tempfile
 
 MODELS = {
-    "Gate": ["Gate", "GateException", "GateBroken"],
-    "SuspendAndRelocate": ["SuspendAndRelocate", "SuspendAndRelocateBroken"],
+    "Gate": ["Gate", "GateException", "GateBroken", "GateRemove", "GateExceptionRemove", "GateRemoveBroken"],
+    "SuspendAndRelocate": [
+        "SuspendAndRelocate",
+        "SuspendAndRelocateBroken",
+        "SuspendAndRelocateRemove",
+        "SuspendAndRelocateRemoveBroken",
+    ],
     "HookSlot": ["HookSlot"],
     "GateHandler": ["GateHandler", "GateHandlerBroken"],
 }
