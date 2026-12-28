@@ -252,7 +252,7 @@ Removal uses the same protocols in reverse.
 Before a commit writes anything, it asks the protocol to check the writes, and a refusal gives the plan back (Q66).
 `SpinGate` refuses to gate code that the system-call strategy runs, as `SystemCalls::runs_code_in` reports it (Q63):
 the committing thread calls that code while its gates are in place, and would spin on its own gate.
-For `NtdllExports`, that code is the 32-byte stub of each of the 14 ntdll functions it calls.
+For `NtdllExports`, that code is the 32-byte stub of each of the 15 ntdll functions it calls.
 `ExceptionGate` has no such problem, because its handler sends the committing thread to the trampoline.
 It refuses instead a target that ntdll runs while it dispatches an exception (Q62):
 a thread that one gate sends into the dispatcher would hit another gate before it reached the handler,
@@ -272,8 +272,16 @@ Windows hot patching replaces a function's 2-byte first instruction the same way
 ([Raymond Chen](https://devblogs.microsoft.com/oldnewthing/20221109-00/?p=107373)).
 Intel's manual asks the thread that runs modified code to execute a serializing instruction first,
 and some Intel processors have errata about code modified without that step
-([JDK-8223613](https://bugs.openjdk.org/browse/JDK-8223613) cites one);
-the gates' swaps and `AtomicWrite` both do without it.
+([JDK-8223613](https://bugs.openjdk.org/browse/JDK-8223613) cites one).
+`NtFlushInstructionCache`, which every protocol calls once its writes are done, runs only on the committing thread,
+so the gates and `AtomicWrite` also call `NtFlushProcessWriteBuffers` (Q80).
+Microsoft documents that its kernel32 wrapper interrupts every processor in the process's affinity,
+and each one returns from the interrupt with `iret`, which Intel lists as serializing.
+`SpinGate` and `ExceptionGate` call it after placing the gates, before swapping them, and at the end;
+`AtomicWrite` calls it before each wait and at the end.
+Linux's `text_poke_bp` puts the same round between its steps.
+Only one moment is left unsynchronized: the instant after a store,
+when a processor that has not serialized since may still run the bytes the store replaced.
 A removal with a padding jump restores the first instruction, waits until it has seen every thread off the jump, then restores the padding (Q78);
 if a thread stays past the timeout, it writes the patch back and fails.
 The neighbouring bytes a store covers are rewritten with the values they hold, and the store retries if another writer changes them first.
@@ -635,4 +643,5 @@ Testing covers what proofs cannot:
 | Q76 | A fifth protocol writes each patch in one store, and the hook-safety page shows it; it refuses a patch that goes beyond the target's first instruction. |
 | Q77 | It is called `AtomicWrite`. |
 | Q78 | `AtomicWrite` restores a padding jump or slot only once every other thread has been seen off it, and writes the patch back on a timeout. |
+| Q80 | `SpinGate`, `ExceptionGate` and `AtomicWrite` make every processor of the process serialize between their steps and at the end of a commit, with `NtFlushProcessWriteBuffers`. |
 | Open question | Reading a running thread's registers with `NtGetContextThread` gives consistent instruction starts: 20,000 reads of a thread in a three-instruction loop all landed on one of its three instructions (Windows 11 build 26300). `SpinGate`, `ExceptionGate` and `AtomicWrite`'s wait on removal depend on this. |

@@ -605,6 +605,9 @@ mod tests {
         fn flush_instruction_cache(&self, _: AddressRange) -> Result<()> {
             unimplemented!()
         }
+        fn serialize_processors(&self) {
+            unimplemented!()
+        }
         fn next_thread(&self, _: Option<ThreadHandle>) -> Result<Option<ThreadHandle>> {
             unimplemented!()
         }

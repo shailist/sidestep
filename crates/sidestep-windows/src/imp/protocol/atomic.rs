@@ -21,8 +21,10 @@ use sidestep_core::{Error, ErrorKind, Result, fallible};
 ///
 /// It relies on the same premise as [`SpinGate`](super::gate::SpinGate)'s gate:
 /// one store within a cache line is atomic, and a thread that starts an instruction sees all of its old bytes or all of its new ones.
-/// Intel's manual asks for a serializing instruction on the running thread for code another thread modifies;
-/// like Windows hot patching, this protocol does without one.
+/// Intel's manual asks for a serializing instruction on the running thread for code another thread modifies.
+/// Every processor of the process is made to serialize before each wait and at the end of the commit.
+/// The one moment left unsynchronized is the instant after a store,
+/// when a processor that has not serialized since may still run the bytes it replaced.
 ///
 /// A padding jump or slot written before the first target is written plainly, since nothing leads there yet.
 /// One written after a target, as a removal restores the padding, may have a thread on it,
@@ -97,6 +99,7 @@ impl AtomicWrite {
         }
         // SAFETY: forwarded from the caller; every range is writable now.
         let result = unsafe { self.write_in_order(system, writes) };
+        system.serialize_processors();
         finish(system, writes, &old_protections);
         result
     }
@@ -115,6 +118,7 @@ impl AtomicWrite {
                 // Threads reach these bytes only through a target written earlier in this commit,
                 // whose old bytes may have led here; its new bytes do not, so a thread seen outside stays outside.
                 let clear = if entered {
+                    system.serialize_processors();
                     wait_until_clear(system, core::slice::from_ref(write), self.timeout)
                 } else {
                     Ok(())
@@ -145,6 +149,9 @@ impl AtomicWrite {
             // SAFETY: the write was made, so its new bytes are there to swap back.
             unsafe { store_in_one_write(write.address, write.new.as_slice(), write.expected.as_slice()) }
                 .map_err(|_| Error::new(ErrorKind::PartiallyApplied).at(write.address))?;
+        }
+        if any_target {
+            system.serialize_processors();
         }
         for write in done.iter().rev().filter(|write| !write.is_entered_directly()) {
             if any_target {

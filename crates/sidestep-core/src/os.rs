@@ -107,6 +107,13 @@ pub trait SystemCalls {
     /// Makes the CPU see code written to `range`.
     fn flush_instruction_cache(&self, range: AddressRange) -> Result<()>;
 
+    /// Makes every processor that runs a thread of this process execute a serializing instruction,
+    /// so that it fetches afterwards any code written before the call.
+    /// Protocols that change code other threads run call it between their steps,
+    /// as Intel's procedure for code modified by another processor asks.
+    /// Like kernel32's `FlushProcessWriteBuffers`, it reports no failure.
+    fn serialize_processors(&self);
+
     /// Opens the thread after `previous` in the current process, or the first thread when `previous` is `None`.
     /// Returns `None` after the last thread.
     /// The caller closes every handle it receives, including `previous` once it has moved on.

@@ -28,6 +28,11 @@ pub trait GateEvents {
 /// so the wait covers all of its bytes, and they are written with the bytes after the gates.
 /// If a thread stays inside past `timeout`, the gates are removed and the bytes left as they were.
 ///
+/// Every processor of the process is made to serialize after the gates are placed, before they are swapped and at the end,
+/// as Linux does between the steps of its own code patching.
+/// The one moment left unsynchronized is the instant after a gate or a swap is stored,
+/// when a processor that has not serialized since may still run the bytes it replaced.
+///
 /// Nothing after the first gate is written allocates or takes a lock:
 /// a thread held at a gate may hold any lock.
 ///
@@ -62,12 +67,14 @@ pub unsafe fn gated_write(
         // SAFETY: the range is writable, and replacing the start of the first instruction with the gate is what the protocol does.
         unsafe { store_atomically(write.address, gate) };
     }
+    system.serialize_processors();
 
     if let Err(error) = wait_until_clear(system, writes, timeout) {
         for write in writes.iter().filter(|write| write.is_entered_directly()) {
             // SAFETY: puts back the bytes the gate replaced; nothing else has been written.
             unsafe { store_atomically(write.address, prefix(&write.expected, gate.len())) };
         }
+        system.serialize_processors();
         finish(system, writes, &old_protections);
         events.finished(writes);
         return Err(error);
@@ -80,10 +87,13 @@ pub unsafe fn gated_write(
             unsafe { core::ptr::write_volatile(write.address.wrapping_add(offset as u64) as *mut u8, byte) };
         }
     }
+    // A thread that runs the swapped-in first bytes goes on into the bytes just written.
+    system.serialize_processors();
     for write in writes.iter().filter(|write| write.is_entered_directly()) {
         // SAFETY: the rest of the patch is in place, so the patch becomes whole in this one write.
         unsafe { store_atomically(write.address, prefix(&write.new, gate.len())) };
     }
+    system.serialize_processors();
     finish(system, writes, &old_protections);
     events.finished(writes);
     Ok(())

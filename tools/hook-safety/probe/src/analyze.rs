@@ -59,6 +59,9 @@ impl SystemCalls for ProbeSystem {
     fn flush_instruction_cache(&self, range: AddressRange) -> sidestep::Result<()> {
         self.live.flush_instruction_cache(range)
     }
+    fn serialize_processors(&self) {
+        self.live.serialize_processors();
+    }
     fn next_thread(&self, previous: Option<ThreadHandle>) -> sidestep::Result<Option<ThreadHandle>> {
         self.live.next_thread(previous)
     }

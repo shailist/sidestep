@@ -161,6 +161,7 @@ ntdll_functions! {
     protect_virtual_memory = "NtProtectVirtualMemory": fn(Handle, *mut usize, *mut usize, u32, *mut u32);
     query_virtual_memory = "NtQueryVirtualMemory": fn(Handle, usize, u32, *mut c_void, usize, *mut usize);
     flush_instruction_cache = "NtFlushInstructionCache": fn(Handle, usize, usize);
+    flush_process_write_buffers = "NtFlushProcessWriteBuffers": fn();
     query_system_information = "NtQuerySystemInformation": fn(u32, *mut c_void, u32, *mut u32);
     get_next_thread = "NtGetNextThread": fn(Handle, Handle, u32, u32, u32, *mut Handle);
     query_information_thread = "NtQueryInformationThread": fn(Handle, u32, *mut c_void, u32, *mut u32);
@@ -413,6 +414,13 @@ impl SystemCalls for NtdllExports {
         check(status, ErrorKind::MemoryProtection).map_err(|error| error.at(range.start))
     }
 
+    /// Microsoft documents that `NtFlushProcessWriteBuffers`' kernel32 wrapper interrupts every processor
+    /// in the process's affinity; each returns from the interrupt with `iret`, which Intel lists as serializing.
+    fn serialize_processors(&self) {
+        // SAFETY: the call takes no arguments.
+        let _ = unsafe { (self.functions.flush_process_write_buffers)() };
+    }
+
     fn next_thread(&self, previous: Option<ThreadHandle>) -> Result<Option<ThreadHandle>> {
         let previous = previous.map_or(core::ptr::null_mut(), |handle| handle.0 as Handle);
         let mut next: Handle = core::ptr::null_mut();
@@ -536,6 +544,7 @@ mod tests {
             Protection::ReadWrite
         );
         system.flush_instruction_cache(range).unwrap();
+        system.serialize_processors();
         assert_eq!(system.query(block).unwrap().protection, Protection::ReadExecute);
         system.free(block).unwrap();
         assert_eq!(system.query(block).unwrap().state, RegionState::Free);
